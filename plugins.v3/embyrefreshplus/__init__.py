@@ -1,6 +1,8 @@
 """EmbyRefreshPlus：整理完成后精准通知 Emby 重扫对应目录，不做全库扫描。"""
 from __future__ import annotations
 
+import hashlib
+import json
 import threading
 import time
 from datetime import datetime
@@ -13,7 +15,7 @@ from app.core.event import Event, eventmanager
 from app.log import logger
 from app.modules.emby.emby import Emby
 from app.plugins import _PluginBase
-from app.schemas import TransferInfo
+from app.schemas import Response, TransferInfo
 from app.schemas.types import EventType, MessageType
 from app.sdk.network import RequestUtils
 
@@ -27,7 +29,7 @@ class EmbyRefreshPlus(_PluginBase):
         "其次按媒体身份取条目自身路径，都不依赖全库扫描。"
     )
     plugin_icon = "embyrefreshplus.png"
-    plugin_version = "1.7.1"
+    plugin_version = "1.8.2"
     plugin_author = "TheOne-668"
     author_url = "https://github.com/TheOne-668"
     plugin_config_prefix = "embyrefreshplus_"
@@ -45,6 +47,8 @@ class EmbyRefreshPlus(_PluginBase):
     _LAST_LIMIT = 20
     # 失败重试 / 回查队列：持久化保存，插件重载或 MP 重启后继续
     _RETRY_KEY = "retry_queue_v1"
+    # 最近一次测试映射结果：详情页按钮无弹窗，结果存这里回显到页面
+    _TEST_KEY = "last_test_mapping_v1"
     _RETRY_LIMIT = 50
     # 失败退避：第 1/2/3 次重试分别等 1/5/15 分钟，之后记异常不再重试
     _RETRY_DELAYS = (60, 300, 900)
@@ -72,6 +76,7 @@ class EmbyRefreshPlus(_PluginBase):
         self._retry_timer: Optional[threading.Timer] = None
         self._lock = threading.RLock()
         self._generation = 0
+        self._last_test: dict[str, Any] = {}
 
     def init_plugin(self, config: Optional[dict] = None) -> None:
         """读取配置并复位运行状态。
@@ -110,6 +115,9 @@ class EmbyRefreshPlus(_PluginBase):
         if isinstance(saved_queue, list):
             self._retry_queue = [dict(item) for item in saved_queue
                                  if isinstance(item, dict) and item.get("server")]
+        saved_test = self.get_data(self._TEST_KEY) or {}
+        if isinstance(saved_test, dict):
+            self._last_test = saved_test
         if self._enabled and self._retry_queue:
             self._schedule_retry_timer()
         # 表单上的「立即刷新 Emby」按钮只借表单这一侧执行，配置里的这些字段不参与运行逻辑；
@@ -153,6 +161,22 @@ class EmbyRefreshPlus(_PluginBase):
                 "description": "返回插件开关、服务器、路径映射与最近事件",
             },
             {
+                "path": "/test_mapping",
+                "endpoint": self._api_test_mapping,
+                "methods": ["GET", "POST"],
+                "auth": "bear",
+                "summary": "测试路径映射",
+                "description": "返回指定 MP 路径会映射到的 Emby 目录，不执行刷新",
+            },
+            {
+                "path": "/queue_action",
+                "endpoint": self._api_queue_action,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "重试队列操作",
+                "description": "对队列条目立即重试或取消",
+            },
+            {
                 "path": "/refresh",
                 "endpoint": self._api_refresh,
                 "methods": ["POST"],
@@ -162,114 +186,364 @@ class EmbyRefreshPlus(_PluginBase):
             },
         ]
 
-    def _api_status(self) -> dict[str, Any]:
-        """返回插件运行状态摘要。
+    def _api_status(self) -> Response:
+        """返回插件运行状态摘要（MP 前端只认 success/message/data 三字段 envelope）。
 
-        :return: 含开关、服务器、映射与最近事件的字典
+        :return: data 含开关、服务器、映射与最近事件
         """
-        return {
-            "success": True,
+        return Response(success=True, message="刷新状态", data={
             "enabled": self._enabled,
             "delay": self._delay,
             "servers": list(self._servers),
             "mappings": [f"{source} => {target}" for source, target in self._path_mappings],
             "pending": sum(len(items) for items in self._pending.values()),
             "retry_queue": len(self._retry_queue),
+            "queue": self._queue_snapshot(),
             "recent": self._recent_events(limit=self._RECENT_LIMIT),
-        }
+        })
 
-    def _api_refresh(self, path: str = "") -> dict[str, Any]:
+    def _api_refresh(self, path: str = "") -> Response:
         """立即执行一次刷新通知。
 
         :param path: 可选，指定要重扫的目录；省略时重放最近一次整理事件
         :return: 执行结果与逐条明细
         """
         results = self._manual_refresh(path)
-        return {"success": any(item.get("ok") for item in results) or bool(results),
-                "results": results}
+        ok = any(item.get("ok") for item in results)
+        return Response(success=ok or bool(results),
+                        message="已通知 Emby 刷新" if ok else "没有可刷新的路径",
+                        data={"results": results})
+
+
+    def _queue_snapshot(self) -> list[dict[str, Any]]:
+        """返回队列公开摘要，不暴露请求内部字段。"""
+        now = time.time()
+        rows = []
+        for item in self._retry_queue:
+            request = item.get("request") or {}
+            due = float(item.get("due_at") or 0)
+            rows.append({
+                "id": self._queue_id(item),
+                "server": item.get("server") or "",
+                "kind": item.get("kind") or "retry",
+                "path": request.get("path") or "",
+                "title": request.get("title") or "",
+                "attempt": int(request.get("_attempt") or 0),
+                "due_in": max(0, int(due - now)),
+            })
+        return rows
+
+    @staticmethod
+    def _queue_id(item: dict) -> str:
+        """队列条目稳定标识，旧持久化条目也能生成。"""
+        if item.get("id"):
+            return str(item["id"])
+        request = item.get("request") or {}
+        raw = "|".join(str(x or "") for x in (
+            item.get("server"), item.get("kind"), item.get("due_at"),
+            request.get("path"), request.get("_attempt")))
+        return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+    def _api_test_mapping(self, path: str = "") -> Response:
+        """测试一条 MP 路径的映射结果，不通知 Emby。"""
+        candidate = Path(str(path or "")).as_posix() if path else ""
+        mapped = self._map_path(candidate) if candidate else ""
+        message = (f"✓ 命中映射，Emby 将扫描：{mapped}" if mapped else
+                   "未命中映射，将按媒体身份定位条目刷新，不扫全库")
+        if not candidate:
+            message = "没有可测试的路径：先有一次整理记录，或在设置页填路径测试"
+        # 详情页按钮走 events 声明、无弹窗，结果持久化后在页面回显
+        self._last_test = {"path": candidate, "mapped": mapped,
+                           "message": message,
+                           "at": datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M:%S")}
+        try:
+            self.save_data(self._TEST_KEY, self._last_test)
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"[EmbyRefreshPlus] 保存测试映射结果失败：{err}")
+        return Response(success=bool(candidate), message=message,
+                        data={"path": candidate, "mapped": mapped,
+                              "matched": bool(mapped)})
+
+    def _api_queue_action(self, entry_id: str = "", action: str = "") -> Response:
+        """立即执行或取消一条重试/回查队列。"""
+        with self._lock:
+            item = next((x for x in self._retry_queue
+                         if self._queue_id(x) == str(entry_id or "")), None)
+            if not item:
+                return Response(success=False, message="队列条目不存在，可能已执行", data={})
+            self._retry_queue = [x for x in self._retry_queue if x is not item]
+            payload = list(self._retry_queue)
+        try:
+            self.save_data(self._RETRY_KEY, payload)
+        except Exception as err:
+            logger.warning(f"[EmbyRefreshPlus] 保存重试队列失败：{err}")
+        self._schedule_retry_timer()
+        if action == "cancel":
+            return Response(success=True, message="已取消该队列条目", data={})
+        if action != "retry_now":
+            return Response(success=False, message="未知队列操作", data={})
+        server_name = str(item.get("server") or "")
+        request = dict(item.get("request") or {})
+        if item.get("kind") == "verify":
+            self._verify_request(server_name, request)
+            return Response(success=True, message="已立即回查", data={})
+        results = self._process_requests(server_name, [request])
+        return Response(success=any(x.get("ok") for x in results),
+                        message="已立即重试", data={"results": results})
+
+    @staticmethod
+    def _event(endpoint: str, method: str = "post",
+               params: Optional[dict] = None) -> dict:
+        """详情页按钮事件声明。
+
+        MP 详情页 PageRender 只认 events 声明（点击后调接口并刷新页面），
+        props 里的 onClick 字符串不会执行，v1.8.0 的按钮因此点了没反应。
+        """
+        return {"click": {"api": f"plugin/EmbyRefreshPlus{endpoint}",
+                          "method": method, "params": params or {}}}
 
     def get_page(self) -> Optional[list[dict]]:
-        """返回插件详情页：运行状态 + 最近事件 + 手动刷新方式。
+        """返回插件详情页：状态总览、流程、手动操作、队列与可筛选事件。
 
         :return: Vuetify JSON 页面内容
         """
         recent = self._recent_events(limit=self._RECENT_LIMIT)
         ok_count = sum(1 for item in recent if item.get("ok"))
-        mapping_lines = [f"{source} => {target}" for source, target in self._path_mappings]
-        status_items = [
-            ("插件开关", "已启用" if self._enabled else "已停用"),
-            ("Emby 服务器", "、".join(self._servers) or "未选择"),
-            ("刷新延迟", f"{self._delay} 秒（最长等待 {self._max_delay} 秒）"),
-            ("重试/回查队列", f"{len(self._retry_queue)} 条"),
-            ("忽略路径", "、".join(self._ignored_paths) or "未设置"),
-            ("路径映射", "；".join(mapping_lines) or "未配置（按媒体身份定位）"),
-            ("最近事件", f"{len(recent)} 条，成功 {ok_count} 条"),
-        ]
-        list_items = [
-            {
-                "component": "VListItem",
-                "props": {"title": name, "subtitle": value},
-            }
-            for name, value in status_items
-        ]
-        event_items = []
-        for item in recent:
-            detail = item.get("detail") or ""
-            title = item.get("path") or ""
-            subtitle = (
-                f"{item.get('at') or ''} · {item.get('method') or ''}"
-                f" · {'成功' if item.get('ok') else '未执行'}"
-                + (f" · {detail}" if detail else "")
-            )
-            event_items.append({
-                "component": "VListItem",
-                "props": {"title": title, "subtitle": subtitle},
+        verify_count = sum(1 for item in recent if "回查" in str(item.get("method") or ""))
+        retry_count = sum(1 for item in recent
+                          if not item.get("ok") or "异常" in str(item.get("method") or ""))
+        servers = "、".join(self._servers) or "未选择 Emby 服务器"
+        state_text = "运行中" if self._enabled else "已停用"
+        state_color = "success" if self._enabled else "warning"
+
+        def chip(text: str, color: str = "primary") -> dict:
+            return {"component": "VChip",
+                    "props": {"size": "small", "variant": "tonal", "color": color,
+                              "class": "mr-2 mb-2"},
+                    "text": text}
+
+        def stat(value: str, label: str, color: str = "") -> dict:
+            return {"component": "VCol", "props": {"cols": 6, "sm": 3},
+                    "content": [{"component": "VCard",
+                                 "props": {"variant": "tonal", "class": "pa-3 text-center"},
+                                 "content": [
+                                     {"component": "div",
+                                      "props": {"class": "text-h5 font-weight-bold",
+                                                "style": f"color:{color}" if color else ""},
+                                      "text": value},
+                                     {"component": "div",
+                                      "props": {"class": "text-caption text-medium-emphasis"},
+                                      "text": label},
+                                 ]}]}
+
+        flow = []
+        for index, label in enumerate([
+                "MP 整理完成", f"防抖合并 {self._delay}s", "路径映射",
+                "Emby 扫目录", f"{self._verify_delay}s 回查确认"], start=1):
+            if index > 1:
+                flow.append({"component": "span",
+                             "props": {"class": "text-medium-emphasis mr-2 mb-2"},
+                             "text": "→"})
+            flow.append(chip(f"{index} {label}", "info" if index in (1, 5) else "primary"))
+
+        # 详情页无输入框/弹窗：测试与刷新都以最近一次整理路径为对象，
+        # 任意路径的测试在设置页「手动刷新」里填路径完成。
+        recent_path = str(recent[0].get("path") or "") if recent else ""
+
+        cards: list[dict] = [{
+            "component": "VCard", "props": {"variant": "tonal", "class": "mb-4"},
+            "content": [
+                {"component": "VCardTitle",
+                 "props": {"class": "d-flex align-center flex-wrap"},
+                 "content": [
+                     chip(f"● {state_text}", state_color),
+                     {"component": "span", "text": servers},
+                     {"component": "VSpacer"},
+                     {"component": "VBtn",
+                      "props": {"color": "primary", "variant": "flat",
+                                "prependIcon": "mdi-refresh"},
+                      "events": self._event("/refresh"),
+                      "text": "立即刷新最近整理"},
+                 ]},
+                {"component": "VCardText", "content": [
+                    {"component": "div", "props": {"class": "mb-3"}, "content": flow},
+                    {"component": "VRow", "props": {"dense": True}, "content": [
+                        stat(str(len(recent)), "最近事件"),
+                        stat(str(ok_count), "成功", "#30d158"),
+                        stat(str(len(self._retry_queue)), "重试 / 回查队列",
+                             "#ff9f0a" if self._retry_queue else ""),
+                        stat(f"{self._delay}s", f"延迟 · 最长等 {self._max_delay}s"),
+                    ]},
+                    {"component": "div", "props": {"class": "text-body-2 mt-3"},
+                     "text": "路径映射：" + ("；".join(
+                         f"{source} => {target}" for source, target in self._path_mappings)
+                         or "未配置（按媒体身份定位）")},
+                    {"component": "div",
+                     "props": {"class": "text-body-2 text-medium-emphasis"},
+                     "text": "忽略路径：" + ("、".join(self._ignored_paths) or "未设置")},
+                ]},
+            ],
+        }, {
+            "component": "VCard", "props": {"variant": "outlined", "class": "mb-4"},
+            "content": [
+                {"component": "VCardTitle", "text": "指定路径刷新 / 路径映射测试"},
+                {"component": "VCardText", "content": [
+                    {"component": "div",
+                     "props": {"class": "text-body-2 text-medium-emphasis mb-3"},
+                     "text": ("以最近一次整理路径为对象测试映射，结果显示在下方；"
+                              "任意路径请到设置页「手动刷新」填路径测试。不盲刷、不扫全库。")},
+                    {"component": "div",
+                     "props": {"class": "text-body-2 mb-3",
+                               "style": "word-break:break-all"},
+                     "text": f"最近整理路径：{recent_path or '暂无整理记录'}"},
+                    {"component": "VBtn",
+                     "props": {"variant": "tonal", "class": "mr-2",
+                               "prependIcon": "mdi-map-marker-check-outline"},
+                     "events": self._event("/test_mapping", "get",
+                                           {"path": recent_path}),
+                     "text": "测试映射"},
+                    {"component": "VBtn",
+                     "props": {"color": "primary", "variant": "flat",
+                               "prependIcon": "mdi-refresh"},
+                     "events": self._event("/refresh", "post",
+                                           {"path": recent_path}),
+                     "text": "刷新此路径"},
+                    *([{"component": "VAlert",
+                        "props": {"type": "success" if self._last_test.get("mapped") else "info",
+                                  "variant": "tonal", "density": "compact",
+                                  "class": "mt-3",
+                                  "text": (f"测试结果（{self._last_test.get('at', '')}）："
+                                           f"{self._last_test.get('message', '')}")}}]
+                      if self._last_test else []),
+                ]},
+            ],
+        }]
+
+        if self._retry_queue:
+            queue_panels = []
+            for item in self._queue_snapshot():
+                kind_text = "回查" if item["kind"] == "verify" else f"重试第 {item['attempt']} 次"
+                due_text = "已到期" if item["due_in"] <= 0 else f"约 {max(1, item['due_in'] // 60)} 分钟后"
+                queue_panels.append({
+                    "component": "VExpansionPanel",
+                    "content": [
+                        {"component": "VExpansionPanelTitle",
+                         "content": [chip(kind_text, "warning"),
+                                     {"component": "span",
+                                      "text": item["title"] or item["path"] or "队列条目"}]},
+                        {"component": "VExpansionPanelText", "content": [
+                            {"component": "div", "props": {"class": "text-body-2 mb-3"},
+                             "text": f"{item['server']} · {due_text} · {item['path']}"},
+                            {"component": "VBtn",
+                             "props": {"size": "small", "color": "primary",
+                                       "variant": "flat", "class": "mr-2"},
+                             "events": self._event(
+                                 "/queue_action", "post",
+                                 {"entry_id": item["id"], "action": "retry_now"}),
+                             "text": "立即重试"},
+                            {"component": "VBtn",
+                             "props": {"size": "small", "variant": "tonal"},
+                             "events": self._event(
+                                 "/queue_action", "post",
+                                 {"entry_id": item["id"], "action": "cancel"}),
+                             "text": "取消"},
+                        ]},
+                    ],
+                })
+            cards.append({
+                "component": "VCard", "props": {"variant": "outlined", "class": "mb-4"},
+                "content": [
+                    {"component": "VCardTitle", "text": "重试 / 回查队列"},
+                    {"component": "VCardText", "content": [
+                        {"component": "VExpansionPanels",
+                         "props": {"variant": "accordion", "multiple": True},
+                         "content": queue_panels}]},
+                ],
             })
-        if not event_items:
-            event_items = [{
-                "component": "VListItem",
-                "props": {"title": "暂无事件", "subtitle": "整理完成后这里会显示命中方式与结果"},
-            }]
-        return [
-            {
-                "component": "VCard",
-                "props": {"variant": "tonal", "class": "mb-4"},
+
+        def event_kind(item: dict) -> str:
+            method = str(item.get("method") or "")
+            if "回查" in method:
+                return "verify"
+            if not item.get("ok") or "异常" in method or "未匹配" in method:
+                return "retry"
+            return "ok"
+
+        def event_panel(item: dict) -> dict:
+            kind = event_kind(item)
+            tag, color = {
+                "ok": ("成功", "success"),
+                "verify": (str(item.get("method") or "回查"),
+                           "success" if item.get("ok") else "warning"),
+                "retry": (str(item.get("method") or "异常"), "error"),
+            }[kind]
+            path = str(item.get("path") or "")
+            title = Path(path).parent.name if Path(path).name.lower().startswith("season") else Path(path).name
+            detail_lines = [
+                f"时间：{item.get('at') or ''}",
+                f"方式：{item.get('method') or ''}",
+                f"MP 路径：{path}",
+            ]
+            if item.get("mapped"):
+                detail_lines.append(f"Emby 目录：{item['mapped']}")
+            if item.get("detail"):
+                detail_lines.append(f"结果：{item['detail']}")
+            return {
+                "component": "VExpansionPanel",
                 "content": [
-                    {"component": "VCardTitle", "text": "运行状态"},
-                    {"component": "VCardText", "content": [
-                        {"component": "VList", "props": {"density": "compact"},
-                         "content": list_items},
+                    {"component": "VExpansionPanelTitle", "content": [
+                        chip(tag, color),
+                        {"component": "span", "text": title or path or "刷新事件"},
+                    ]},
+                    {"component": "VExpansionPanelText", "content": [
+                        {"component": "div",
+                         "props": {"class": "text-body-2 mb-3",
+                                   "style": "white-space:pre-line;word-break:break-all"},
+                         "text": "\n".join(detail_lines)},
+                        {"component": "VBtn",
+                         "props": {"size": "small", "color": "primary",
+                                   "variant": "flat", "class": "mr-2"},
+                         "events": self._event("/refresh", "post", {"path": path}),
+                         "text": "重刷这一条"},
+                        {"component": "VBtn",
+                         "props": {"size": "small", "variant": "tonal"},
+                         "events": self._event("/test_mapping", "get", {"path": path}),
+                         "text": "测试这一条的映射"},
                     ]},
                 ],
-            },
-            {
-                "component": "VCard",
-                "props": {"variant": "outlined", "class": "mb-4"},
-                "content": [
-                    {"component": "VCardTitle", "text": "最近事件"},
-                    {"component": "VCardText", "content": [
-                        {"component": "VList", "props": {"density": "compact"},
-                         "content": event_items},
+            }
+
+        def event_list(kind: str) -> list[dict]:
+            items = [item for item in recent if kind == "all" or event_kind(item) == kind]
+            if not items:
+                return [{"component": "VAlert",
+                         "props": {"type": "info", "variant": "tonal",
+                                   "text": "这一类暂无事件"}}]
+            return [{"component": "VExpansionPanels",
+                     "props": {"variant": "accordion", "multiple": True},
+                     "content": [event_panel(item) for item in items]}]
+
+        # PageRender 不绑定 model，页签筛选切不动；改成计数胶囊 + 全部列表
+        cards.append({
+            "component": "VCard", "props": {"variant": "outlined", "class": "mb-4"},
+            "content": [
+                {"component": "VCardTitle", "text": "最近事件"},
+                {"component": "VCardText", "content": [
+                    {"component": "div", "props": {"class": "mb-2"}, "content": [
+                        chip(f"全部 {len(recent)}"),
+                        chip(f"成功 {ok_count}", "success"),
+                        chip(f"回查 {verify_count}", "info"),
+                        chip(f"重试 / 异常 {retry_count}",
+                             "error" if retry_count else "success"),
                     ]},
-                ],
-            },
-            {
-                "component": "VAlert",
-                "props": {
-                    "type": "info",
-                    "variant": "tonal",
-                    "title": "手动刷新",
-                    "text": (
-                        "打开「设置」页，点「立即刷新 Emby」按钮即可马上通知重扫；"
-                        "也可以在聊天里发送 /embyrefresh，带参数时只刷新指定目录，例如 /embyrefresh "
-                        "/downloads/影视中心（已整理）/07-国漫/斗破苍穹 (2017) {tmdb=79481}/Season 05"
-                    ),
-                },
-            },
-        ]
+                    *event_list("all"),
+                ]},
+            ],
+        })
+        return cards
 
     def get_form(self) -> tuple[list[dict], dict[str, Any]]:
-        """返回配置表单与默认配置。
+        """返回分组配置表单与默认配置。
 
         :return: (表单结构, 默认配置)
         """
@@ -279,141 +553,174 @@ class EmbyRefreshPlus(_PluginBase):
             for config in configs
             if config.name and config.type == "emby"
         ]
-        fields = [
-            {"component": "VSwitch", "props": {
-                "model": "enabled", "label": "启用插件",
-            }},
-            {"component": "VSelect", "props": {
-                "model": "mediaservers", "label": "Emby 媒体服务器",
-                "items": embys, "multiple": True, "chips": True, "clearable": True,
-            }},
-            {"component": "VTextField", "props": {
-                "model": "delay", "label": "刷新延迟（秒）", "type": "number",
-            }},
-            {"component": "VTextField", "props": {
-                "model": "max_delay", "label": "防抖最长等待（秒）", "type": "number",
-                "hint": "持续批量整理时最迟等这么久就先刷一次，不无限往后推。",
-                "persistentHint": True,
-            }},
-            {"component": "VTextField", "props": {
-                "model": "verify_delay", "label": "入库回查延迟（秒）", "type": "number",
-                "hint": "通知 Emby 后隔这么久回查条目是否真的建出来；没建出来自动重试，失败按 1/5/15 分钟退避。",
-                "persistentHint": True,
-            }},
-            {"component": "VTextarea", "props": {
-                "model": "ignore_paths", "label": "忽略路径（每行一个）", "rows": 3,
-                "autoGrow": True,
-            }},
-            {"component": "VTextarea", "props": {
-                "model": "path_mappings",
-                "label": "路径映射（每行一条：MP 路径 => Emby 路径）",
-                "rows": 4, "autoGrow": True,
-                "hint": "MP 与 Emby 看到的目录名不一致时使用，例如 "
-                        "/downloads/影视中心（已整理） => /media。"
-                        "命中后直接通知 Emby 重扫映射后的目录；未配置或未命中时按媒体身份定位。",
-                "persistentHint": True,
-            }},
-            {"component": "VSwitch", "props": {
-                "model": "refresh_now",
-                "label": "保存后立即刷新一次（自动复位）",
-                "hint": "浏览器直连按钮受限时用这个：勾选后点保存即触发一次刷新，随后自动复位。",
-                "persistentHint": True,
-            }},
-            {"component": "VTextField", "props": {
-                "model": "refresh_path",
-                "label": "要刷新的路径（可留空）",
-                "hint": "填 MP 侧路径，例如 "
-                        "/downloads/影视中心（已整理）/07-国漫/斗破苍穹 (2017) {tmdb=79481}/Season 05；"
-                        "留空则刷新排队中或最近一次的整理路径。",
-                "persistentHint": True, "clearable": True,
-            }},
-            {"component": "VTextField", "props": {
-                "model": "refresh_result", "label": "刷新结果", "readonly": True,
-                "variant": "solo-filled", "density": "compact",
-                "hint": "点上方按钮后在这里显示每一条通知的结果。",
-                "persistentHint": True,
-            }},
-        ]
-        # 「立即刷新 Emby」按钮：Vuetify JSON 表单没有统一的插件接口调用通道，
-        # 这里用同源 fetch 调插件自己的 /refresh 接口，令牌按 cookie 与 localStorage
-        # 的常见键名兜底读取；取不到令牌时仍会尝试，失败结果会写在 refresh_result 里。
+
+        def row(field: dict) -> dict:
+            return {"component": "VRow", "props": {"class": "mb-3", "dense": True},
+                    "content": [{"component": "VCol", "props": {"cols": 12},
+                                 "content": [field]}]}
+
+        def card(title: str, desc: str, content: list[dict]) -> dict:
+            return {"component": "VCard",
+                    "props": {"variant": "outlined", "class": "mb-4"},
+                    "content": [
+                        {"component": "VCardTitle", "text": title},
+                        {"component": "VCardSubtitle",
+                         "props": {"class": "text-wrap mb-3"}, "text": desc},
+                        {"component": "VCardText", "content": content},
+                    ]}
+
+        # FormRender 把 on* 字符串包成 return (字符串)(event)，必须是函数表达式
+        validate_js = (
+            "() => {var d=Number(delay||0),m=Number(max_delay||0),"
+            "v=Number(verify_delay||0);"
+            "timing_result=(m>d&&v>=30?'✓ 时序合理：':'⚠ 建议调整：')"
+            "+'整理完成 → 静默 '+d+'s → Emby 扫目录 → '+v+'s 后回查"
+            " → 失败 1 / 5 / 15 分钟重试'"
+            "+(m>d&&v>=30?'':'；最长等待应大于防抖延迟，回查建议至少 30 秒');}"
+        )
+
+        def preset(label: str, delay: int, max_delay: int, verify: int) -> dict:
+            return {"component": "VBtn",
+                    "props": {"size": "small", "variant": "tonal", "class": "mr-2 mb-2",
+                              "onClick": (f"() => {{delay={delay};max_delay={max_delay};"
+                                          f"verify_delay={verify};({validate_js})();}}")},
+                    "text": label}
+
+        # 「立即刷新 Emby」按钮借表单 JS 调插件自己的 /refresh 接口；
+        # 令牌从 pinia 持久化 auth store / cookie 兜底读取。
         refresh_js = (
-            "(function(){"
-            "var t='';"
-            # 前端把登录态放在 pinia 的 auth store 里并持久化到 localStorage，
-            # 常见形态是 {"token":"..."}，因此先按 JSON 取 token，再退回裸值。
+            "() => {var t='';"
             "function tokenOf(v){if(!v)return '';try{var o=JSON.parse(v);"
-            "var k=o&&(o.token||(o.state&&o.state.token));"
-            "if(k)return String(k);}catch(e){}return '';}"
-            "try{['auth','persist:auth','user','setting'].forEach(function(k){"
-            "if(!t){t=tokenOf(window.localStorage.getItem(k));}});}catch(e){}"
+            "var k=o&&(o.token||(o.state&&o.state.token));if(k)return String(k);}catch(e){}return '';}"
+            "try{for(var i=0;i<window.localStorage.length;i++){"
+            "var x=tokenOf(window.localStorage.getItem(window.localStorage.key(i)));"
+            "if(x){t=x;break;}}}catch(e){}"
             "try{var m=document.cookie.match(/(?:^|; )(?:token|jwt_token|access_token)=([^;]+)/);"
-            "if(!t&&m){t=decodeURIComponent(m[1]);}}catch(e){}"
-            "if(!t){try{['token','jwt_token','access_token'].forEach(function(k){"
-            "var v=window.localStorage.getItem(k);"
-            "if(!t&&v){t=tokenOf(v)||String(v).replace(/^\"|\"$/g,'');}});}catch(e){}}"
-            # 兜底：扫一遍 localStorage，找带 token 字段的 JSON（持久化 store 名可能不同）
-            "if(!t){try{for(var i=0;i<window.localStorage.length;i++){"
-            "var k2=window.localStorage.key(i);"
-            "var x=tokenOf(window.localStorage.getItem(k2));"
-            "if(x){t=x;break;}}}catch(e){}}"
+            "if(!t&&m)t=decodeURIComponent(m[1]);}catch(e){}"
             "try{refresh_result='正在通知 Emby…';}catch(e){}"
             "var p='';try{p=(refresh_path||'').trim();}catch(e){}"
             "var u='/api/v1/plugin/EmbyRefreshPlus/refresh'"
             "+(p?('?path='+encodeURIComponent(p)):'');"
-            "var h={'Content-Type':'application/json'};"
-            "if(t){h.Authorization='Bearer '+t;}"
+            "var h={'Content-Type':'application/json'};if(t)h.Authorization='Bearer '+t;"
             "fetch(u,{method:'POST',headers:h,credentials:'include'})"
             ".then(function(r){return r.text().then(function(x){return {code:r.status,body:x};});})"
             ".then(function(o){var s='HTTP '+o.code;"
-            "if(o.code===401){s='HTTP 401 · 未取到登录令牌，请改用下方「保存后立即刷新一次」开关';}"
+            "if(o.code===401)s='HTTP 401 · 未取到登录令牌，请改用「保存后立即刷新一次」开关';"
             "else{try{var d=JSON.parse(o.body);"
-            "if(d&&d.results){s=d.results.map(function(x){"
-            "return (x.method||'')+' · '+(x.ok?'成功':'未执行')"
-            "+(x.detail?(' · '+x.detail):'');}).join(' / ')||'没有可刷新的路径';}}catch(e){}}"
+            "var rs=d&&((d.data&&d.data.results)||d.results);if(rs)s=rs.map(function(x){return (x.method||'')+' · '"
+            "+(x.ok?'成功':'未执行')+(x.detail?(' · '+x.detail):'');}).join(' / ')"
+            "||'没有可刷新的路径';}catch(e){}}"
             "try{refresh_result=s;}catch(e){alert(s);}})"
             ".catch(function(e){try{refresh_result='刷新失败：'+e;}"
-            "catch(x){alert('刷新失败：'+e);}});"
-            "})()"
+            "catch(x){alert('刷新失败：'+e);}});}"
         )
-        content = []
-        for field in fields:
-            content.append({
-                "component": "VRow",
-                "props": {"class": "mb-3", "dense": True},
-                "content": [{
-                    "component": "VCol",
-                    "props": {"cols": 12},
-                    "content": [field],
-                }],
-            })
-        content.append({
-            "component": "VRow",
-            "props": {"class": "mb-2", "dense": True},
-            "content": [{
-                "component": "VCol",
-                "props": {"cols": 12},
-                "content": [
-                    {
-                        "component": "VBtn",
-                        "props": {
-                            "color": "primary", "variant": "flat",
-                            "prependIcon": "mdi-refresh", "onClick": refresh_js,
-                        },
-                        "text": "立即刷新 Emby",
-                    },
-                    {
-                        "component": "VAlert",
-                        "props": {
-                            "type": "info", "variant": "tonal", "density": "compact",
-                            "class": "mt-3",
-                            "text": "点按钮会立即通知 Emby 重扫当前排队或最近一次整理的目录；"
-                                    "也可以在聊天里发送 /embyrefresh。",
-                        },
-                    },
-                ],
-            }],
-        })
+        # 测试映射只用当前表单里未保存的映射文本计算，保存前就能看结果
+        test_mapping_js = (
+            "() => {var p='';try{p=(refresh_path||'').trim();}catch(e){}"
+            "if(!p){refresh_result='先在「要刷新的路径」填一条 MP 侧目录，再点测试映射';return;}"
+            "var lines=[];try{lines=String(path_mappings||'').split('\\n');}catch(e){}"
+            "var best=null;lines.forEach(function(line){var parts=line.split(/=>|->/);"
+            "if(parts.length<2)return;var a=parts[0].trim().replace(/\\/$/,'');"
+            "var b=parts[1].trim().replace(/\\/$/,'');"
+            "if(a&&(p===a||p.indexOf(a+'/')===0)&&(!best||a.length>best[0].length))best=[a,b];});"
+            "refresh_result=best?('✓ 命中映射，Emby 将扫描：'+best[1]+p.slice(best[0].length))"
+            ":('未命中映射：将按媒体身份定位 Emby 条目刷新，不扫全库');}"
+        )
+
+        content = [
+            card("1. 基本", "先确认插件开着、通知哪台 Emby；其余保持推荐值即可。", [
+                row({"component": "VSwitch", "props": {
+                    "model": "enabled", "label": "启用插件",
+                    "hint": "MP 整理完成后自动通知 Emby 精准扫目录；关闭后手动刷新也停用。",
+                    "persistentHint": True}}),
+                row({"component": "VSelect", "props": {
+                    "model": "mediaservers", "label": "Emby 媒体服务器",
+                    "items": embys, "multiple": True, "chips": True, "clearable": True,
+                    "hint": "只通知选中的服务器。", "persistentHint": True}}),
+            ]),
+            card("2. 刷新时序", "不用逐个理解秒数：先选预设，需要时再微调；改完点保存生效。", [
+                {"component": "div", "props": {"class": "mb-2"}, "content": [
+                    preset("极速追更 5 / 30 / 60", 5, 30, 60),
+                    preset("推荐均衡 10 / 60 / 90", 10, 60, 90),
+                    preset("批量整理 20 / 120 / 180", 20, 120, 180),
+                    {"component": "VBtn",
+                     "props": {"size": "small", "variant": "text", "class": "mb-2",
+                               "onClick": "() => {delay=10;max_delay=60;verify_delay=90;("
+                                          + validate_js + ")();}"},
+                     "text": "恢复推荐值"},
+                ]},
+                {"component": "VRow", "props": {"dense": True}, "content": [
+                    {"component": "VCol", "props": {"cols": 12, "sm": 4}, "content": [
+                        {"component": "VTextField", "props": {
+                            "model": "delay", "label": "防抖延迟（秒）", "type": "number",
+                            "hint": "最后一集整理完再等这么久，合并批量通知。",
+                            "persistentHint": True, "onBlur": validate_js}}]},
+                    {"component": "VCol", "props": {"cols": 12, "sm": 4}, "content": [
+                        {"component": "VTextField", "props": {
+                            "model": "max_delay", "label": "最长等待（秒）", "type": "number",
+                            "hint": "持续整理时最迟到点先刷，不无限往后推。",
+                            "persistentHint": True, "onBlur": validate_js}}]},
+                    {"component": "VCol", "props": {"cols": 12, "sm": 4}, "content": [
+                        {"component": "VTextField", "props": {
+                            "model": "verify_delay", "label": "入库回查（秒）", "type": "number",
+                            "hint": "确认条目真的建出来；没有就自动重试。",
+                            "persistentHint": True, "onBlur": validate_js}}]},
+                ]},
+                row({"component": "VTextField", "props": {
+                    "model": "timing_result", "label": "时序预览", "readonly": True,
+                    "variant": "solo-filled", "density": "compact"}}),
+            ]),
+            card("3. 路径规则", "MP 与 Emby 看到的目录名不同才需要映射；保存前可先测试一条真实路径。", [
+                row({"component": "VTextarea", "props": {
+                    "model": "path_mappings",
+                    "label": "路径映射（每行一条：MP 路径 => Emby 路径）",
+                    "rows": 4, "autoGrow": True,
+                    "hint": "例如 /downloads/影视中心（已整理） => /media。"
+                            "命中后直接通知 Emby 重扫映射后的目录；未命中时按媒体身份定位。",
+                    "persistentHint": True}}),
+                {"component": "VExpansionPanels",
+                 "props": {"variant": "accordion", "class": "mb-3"},
+                 "content": [{"component": "VExpansionPanel", "content": [
+                     {"component": "VExpansionPanelTitle", "text": "高级：忽略路径"},
+                     {"component": "VExpansionPanelText", "content": [
+                         {"component": "VTextarea", "props": {
+                             "model": "ignore_paths",
+                             "label": "忽略路径（每行一个）", "rows": 3, "autoGrow": True,
+                             "hint": "命中这些路径时不通知 Emby；没有特殊目录就留空。",
+                             "persistentHint": True}},
+                     ]},
+                 ]}]},
+            ]),
+            card("4. 手动刷新", "这是立即执行的操作，不和上面的配置保存混在一起；留空则刷新最近一次整理目录。", [
+                row({"component": "VTextField", "props": {
+                    "model": "refresh_path", "label": "要刷新的路径（可留空）",
+                    "hint": "填 MP 侧路径；留空则刷新排队中或最近一次的整理路径。"
+                            "测试映射也用这一条路径。",
+                    "persistentHint": True, "clearable": True}}),
+                {"component": "div", "props": {"class": "mb-3"}, "content": [
+                    {"component": "VBtn",
+                     "props": {"variant": "tonal", "class": "mr-2",
+                               "prependIcon": "mdi-map-marker-check-outline",
+                               "onClick": test_mapping_js},
+                     "text": "测试映射"},
+                    {"component": "VBtn",
+                     "props": {"color": "primary", "variant": "flat",
+                               "prependIcon": "mdi-refresh", "onClick": refresh_js},
+                     "text": "立即刷新 Emby"},
+                ]},
+                row({"component": "VTextField", "props": {
+                    "model": "refresh_result", "label": "测试 / 刷新结果",
+                    "readonly": True, "variant": "solo-filled", "density": "compact"}}),
+                row({"component": "VSwitch", "props": {
+                    "model": "refresh_now",
+                    "label": "保存后立即刷新一次（自动复位）",
+                    "hint": "浏览器直连按钮受限时用这个：勾选后点保存即触发一次刷新，随后自动复位。",
+                    "persistentHint": True}}),
+                {"component": "VAlert", "props": {
+                    "type": "info", "variant": "tonal", "density": "compact",
+                    "text": "也可以在聊天里发送 /embyrefresh，带参数时只刷新指定目录。"}},
+            ]),
+        ]
         return [{"component": "VForm", "content": content}], {
             "enabled": False,
             "delay": 10,
@@ -425,6 +732,7 @@ class EmbyRefreshPlus(_PluginBase):
             "refresh_now": False,
             "refresh_path": "",
             "refresh_result": "",
+            "timing_result": "✓ 时序合理：整理完成 → 静默 10s → Emby 扫目录 → 90s 后回查 → 失败 1 / 5 / 15 分钟重试",
         }
 
     def _schedule_manual_refresh(self) -> None:
@@ -963,6 +1271,9 @@ class EmbyRefreshPlus(_PluginBase):
                         and str((item.get("request") or {}).get("path") or "") == path)
             ]
             self._retry_queue.append({
+                "id": hashlib.sha1(
+                    f"{server_name}|{kind}|{due_at}|{path}".encode("utf-8")
+                ).hexdigest()[:16],
                 "server": server_name, "kind": kind,
                 "due_at": float(due_at), "request": dict(request),
             })

@@ -56,7 +56,13 @@ _stub("app.modules")
 _stub("app.modules.emby")
 _stub("app.modules.emby.emby", Emby=object)
 _stub("app.plugins", _PluginBase=_PluginBase)
-_stub("app.schemas", TransferInfo=dict)
+class _Response:
+    """模拟宿主 schemas.Response envelope：只允许 success/message/data。"""
+    def __init__(self, success=True, message="", data=None):
+        self.success, self.message, self.data = success, message, data
+
+
+_stub("app.schemas", TransferInfo=dict, Response=_Response)
 _stub("app.schemas.types",
       EventType=types.SimpleNamespace(TransferComplete="tc", PluginAction="pa"),
       MessageType=types.SimpleNamespace(Plugin="plugin"))
@@ -71,7 +77,7 @@ EmbyRefreshPlus = _mod.EmbyRefreshPlus
 
 
 def test_version_and_icon():
-    assert EmbyRefreshPlus.plugin_version == "1.7.1"
+    assert EmbyRefreshPlus.plugin_version == "1.8.2"
     assert EmbyRefreshPlus.plugin_icon == "embyrefreshplus.png"
     assert (_PLUGIN.parent / "embyrefreshplus.png").exists()
 
@@ -152,3 +158,17 @@ def test_verify_skips_without_identity():
     assert len(plugin._retry_queue) == 1
     assert plugin._retry_queue[0]["kind"] == "verify"
     plugin.stop_service()
+
+
+def test_api_envelope_only_three_fields():
+    """MP 前端校验 envelope 恰好三字段，多字段会报「服务器返回了无效响应」。"""
+    plugin = EmbyRefreshPlus()
+    plugin.init_plugin({"enabled": True, "mediaservers": ["TheOne（New）"],
+                        "path_mappings": "/downloads/影视中心（已整理） => /media"})
+    for resp in (plugin._api_status(),
+                 plugin._api_test_mapping("/downloads/影视中心（已整理）/07-国漫/x"),
+                 plugin._api_queue_action("不存在", "cancel")):
+        assert set(vars(resp)) == {"success", "message", "data"}
+        assert isinstance(resp.success, bool) and isinstance(resp.message, str)
+    assert plugin._api_test_mapping(
+        "/downloads/影视中心（已整理）/07-国漫/x").data["mapped"] == "/media/07-国漫/x"
