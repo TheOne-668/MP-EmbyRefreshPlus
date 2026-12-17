@@ -33,16 +33,19 @@ class EmbyRefreshPlus(_PluginBase):
     # 裸文件名会被 MP 前端从内置图标库 /plugin_icon/ 取，定制图不在里面会显示默认拼图；
     # 必须给完整 raw URL（仓库根目录图标），前端对 http 开头原样使用。
     plugin_icon = "https://raw.githubusercontent.com/TheOne-668/MP-EmbyRefreshPlus/main/embyrefreshplus.png"
-    plugin_version = "1.8.6"
+    plugin_version = "1.8.7"
     plugin_author = "TheOne-668"
     author_url = "https://github.com/TheOne-668"
     plugin_config_prefix = "embyrefreshplus_"
     plugin_order = 15
     auth_level = 1
 
-    # 持久化保留近一个月（30 天）：批量整理一次几十集，20 条很快被冲掉；
-    # 每条只有路径/时间/结果几百字节，一个月几百条也就几百 KB。
+    # 持久化默认保留 30 天（设置页「历史保留（天）」可改 1–365）：
+    # 批量整理一次几十集，20 条很快被冲掉；每条只有路径/时间/结果
+    # 几百字节，一个月几百条也就几百 KB。
     _RETENTION_DAYS = 30
+    _RETENTION_MIN = 1
+    _RETENTION_MAX = 365
     # 防失控安全上限：正常由时间决定保留量，异常刷屏时不让插件数据无限涨
     _RECENT_LIMIT = 1000
     # 页面/接口只展示最近 100 条，避免一个月事件全渲染拖慢详情页
@@ -73,6 +76,7 @@ class EmbyRefreshPlus(_PluginBase):
         self._delay = 10
         self._max_delay = self._MAX_DELAY
         self._verify_delay = self._VERIFY_DELAY
+        self._retention_days = self._RETENTION_DAYS
         self._servers: list[str] = []
         self._ignored_paths = ["/media-115-CD2", "/media-115-strm"]
         self._path_mappings: list[tuple[str, str]] = []
@@ -88,16 +92,29 @@ class EmbyRefreshPlus(_PluginBase):
         self._last_test: dict[str, Any] = {}
 
     @classmethod
+    def _normalize_retention_days(cls, value: Any) -> int:
+        """把配置里的保留天数收进 1–365，非法值回退默认 30 天。"""
+        try:
+            days = int(float(value))
+        except (TypeError, ValueError):
+            return cls._RETENTION_DAYS
+        return max(cls._RETENTION_MIN, min(cls._RETENTION_MAX, days))
+
+    @classmethod
     def _prune_recent_records(cls, records: list,
-                              now: Optional[datetime] = None) -> list[dict]:
-        """按时间保留近一个月事件，另加安全上限防失控。
+                              now: Optional[datetime] = None,
+                              retention_days: Optional[int] = None) -> list[dict]:
+        """按设置保留天数清理事件，另加安全上限防失控。
 
         :param records: 持久化事件列表（旧在前、新在后）
         :param now: 当前时间（上海时区），测试可注入
+        :param retention_days: 保留天数，省略时用默认 30 天
         :return: 保留下来的事件列表
         """
         now = now or datetime.now(ZoneInfo("Asia/Shanghai"))
-        cutoff = now - timedelta(days=cls._RETENTION_DAYS)
+        days = cls._normalize_retention_days(
+            cls._RETENTION_DAYS if retention_days is None else retention_days)
+        cutoff = now - timedelta(days=days)
         kept = []
         for item in records:
             if not isinstance(item, dict):
@@ -115,18 +132,22 @@ class EmbyRefreshPlus(_PluginBase):
 
     @classmethod
     def _prune_last_requests(cls, requests: dict,
-                             now_epoch: Optional[float] = None) -> dict:
-        """按时间保留近一个月刷新请求，另加安全上限防失控。
+                             now_epoch: Optional[float] = None,
+                             retention_days: Optional[int] = None) -> dict:
+        """按设置保留天数清理刷新请求，另加安全上限防失控。
 
         旧版本条目没有 saved_at：首次加载时按当前时间补戳，
-        从升级起再保留一个月，不直接丢掉可重放记录。
+        从升级起再按保留天数留存，不直接丢掉可重放记录。
 
         :param requests: 路径 -> 请求 的持久化字典
         :param now_epoch: 当前 epoch 秒，测试可注入
+        :param retention_days: 保留天数，省略时用默认 30 天
         :return: 保留下来的请求字典（旧在前、新在后）
         """
         now_epoch = time.time() if now_epoch is None else now_epoch
-        cutoff = now_epoch - cls._RETENTION_DAYS * 86400
+        days = cls._normalize_retention_days(
+            cls._RETENTION_DAYS if retention_days is None else retention_days)
+        cutoff = now_epoch - days * 86400
         kept: dict[str, dict[str, Any]] = {}
         for key, value in requests.items():
             if not isinstance(value, dict):
@@ -166,6 +187,8 @@ class EmbyRefreshPlus(_PluginBase):
             self._verify_delay = max(10, min(1800, int(config.get("verify_delay", self._VERIFY_DELAY))))
         except (TypeError, ValueError):
             self._verify_delay = self._VERIFY_DELAY
+        self._retention_days = self._normalize_retention_days(
+            config.get("retention_days", self._RETENTION_DAYS))
         self._servers = list(config.get("mediaservers") or [])
         paths = config.get("ignore_paths", ["/media-115-CD2", "/media-115-strm"])
         if isinstance(paths, str):
@@ -175,16 +198,18 @@ class EmbyRefreshPlus(_PluginBase):
         # 恢复上次处理过的刷新请求：插件重载后按钮仍能重放，而不是直接报「没有可刷新的路径」
         saved_requests = self.get_data(self._LAST_KEY) or {}
         if isinstance(saved_requests, dict):
-            self._last_requests = self._prune_last_requests(saved_requests)
+            self._last_requests = self._prune_last_requests(saved_requests,
+                                          retention_days=self._retention_days)
             if self._last_requests != saved_requests:
                 try:
                     self.save_data(self._LAST_KEY, dict(self._last_requests))
                 except Exception as err:  # noqa: BLE001
                     logger.warning(f"[EmbyRefreshPlus] 清理过期刷新请求失败：{err}")
-        # 最近事件同样在加载时清掉一个月前的，页面统计不含过期记录
+        # 最近事件同样在加载时按保留天数清理，页面统计不含过期记录
         saved_recent = self.get_data(self._RECENT_KEY) or []
         if isinstance(saved_recent, list):
-            pruned_recent = self._prune_recent_records(saved_recent)
+            pruned_recent = self._prune_recent_records(saved_recent,
+                                           retention_days=self._retention_days)
             if pruned_recent != saved_recent:
                 try:
                     self.save_data(self._RECENT_KEY, pruned_recent)
@@ -279,9 +304,10 @@ class EmbyRefreshPlus(_PluginBase):
             "pending": sum(len(items) for items in self._pending.values()),
             "retry_queue": len(self._retry_queue),
             "queue": self._queue_snapshot(),
-            "retention_days": self._RETENTION_DAYS,
+            "retention_days": self._retention_days,
             "recent_total": len(self._prune_recent_records(
-                self.get_data(self._RECENT_KEY) or [])),
+                self.get_data(self._RECENT_KEY) or [],
+                retention_days=self._retention_days)),
             "recent": self._recent_events(limit=self._RECENT_DISPLAY_LIMIT),
         })
 
@@ -442,7 +468,8 @@ class EmbyRefreshPlus(_PluginBase):
         """
         recent = self._recent_events(limit=self._RECENT_DISPLAY_LIMIT)
         recent_total = len(self._prune_recent_records(
-            self.get_data(self._RECENT_KEY) or []))
+            self.get_data(self._RECENT_KEY) or [],
+            retention_days=self._retention_days))
         ok_count = sum(1 for item in recent if item.get("ok"))
         verify_count = sum(1 for item in recent if "回查" in str(item.get("method") or ""))
         retry_count = sum(1 for item in recent
@@ -503,7 +530,7 @@ class EmbyRefreshPlus(_PluginBase):
                 {"component": "VCardText", "content": [
                     {"component": "div", "props": {"class": "mb-3"}, "content": flow},
                     {"component": "VRow", "props": {"dense": True}, "content": [
-                        stat(str(recent_total), f"近{self._RETENTION_DAYS}天事件"),
+                        stat(str(recent_total), f"近{self._retention_days}天事件"),
                         stat(str(ok_count), "成功", "#30d158"),
                         stat(str(len(self._retry_queue)), "重试 / 回查队列",
                              "#ff9f0a" if self._retry_queue else ""),
@@ -658,7 +685,7 @@ class EmbyRefreshPlus(_PluginBase):
                 {"component": "VCardTitle", "text": "最近事件"},
                 {"component": "VCardText", "content": [
                     {"component": "div", "props": {"class": "mb-2"}, "content": [
-                        chip(f"展示最近 {len(recent)} / 近{self._RETENTION_DAYS}天共 {recent_total}"),
+                        chip(f"展示最近 {len(recent)} / 近{self._retention_days}天共 {recent_total}"),
                         chip(f"成功 {ok_count}", "success"),
                         chip(f"回查 {verify_count}", "info"),
                         chip(f"重试 / 异常 {retry_count}",
@@ -797,6 +824,21 @@ class EmbyRefreshPlus(_PluginBase):
                 row({"component": "VTextField", "props": {
                     "model": "timing_result", "label": "时序预览", "readonly": True,
                     "variant": "solo-filled", "density": "compact"}}),
+                {"component": "div", "props": {"class": "mb-2"}, "content": [
+                    {"component": "VBtn",
+                     "props": {"size": "small", "variant": "tonal",
+                               "class": "mr-2 mb-2",
+                               "onClick": f"() => {{retention_days={days};}}"},
+                     "text": f"保留 {days} 天"}
+                    for days in (7, 30, 90, 180)
+                ]},
+                row({"component": "VTextField", "props": {
+                    "model": "retention_days", "label": "历史保留（天）",
+                    "type": "number", "min": 1, "max": 365,
+                    "hint": "最近事件与刷新请求保留天数，默认 30，可设 1–365；"
+                            "改小保存后立即清掉更早记录，改大只影响今后"
+                            "（已清掉的找不回）。详情页仍只展示最近 100 条。",
+                    "persistentHint": True}}),
             ]),
             card("3. 路径规则", "MP 与 Emby 看到的目录名不同才需要映射；保存前可先测试一条真实路径。", [
                 row({"component": "VTextarea", "props": {
@@ -854,6 +896,7 @@ class EmbyRefreshPlus(_PluginBase):
             "delay": 10,
             "max_delay": 60,
             "verify_delay": 90,
+            "retention_days": 30,
             "mediaservers": [],
             "ignore_paths": ["/media-115-CD2", "/media-115-strm"],
             "path_mappings": "",
@@ -1084,10 +1127,11 @@ class EmbyRefreshPlus(_PluginBase):
                 self._timers.clear()
                 self._timer_tokens.clear()
             if not requests:
-                # 持久化保留近一个月后不能整月重放：只重放最近一次整理
+                # 持久化保留多天后不能整段重放：只重放最近一次整理
                 with self._lock:
                     self._last_requests = self._prune_last_requests(
-                        self._last_requests)
+                        self._last_requests,
+                        retention_days=self._retention_days)
                     last = list(self._last_requests.values())[-1:]
                 requests = [dict(item) for item in last]
         if not requests or not self._servers:
@@ -1209,7 +1253,7 @@ class EmbyRefreshPlus(_PluginBase):
     def _remember_requests(self, requests: list[dict[str, Any]]) -> None:
         """记住最近处理过的刷新请求，供插件重载后重放。
 
-        按时间保留近一个月（另加安全上限），记录写入插件数据，
+        按设置保留天数留存（另加安全上限），记录写入插件数据，
         重载后由 init_plugin 恢复。
 
         :param requests: 本次处理过的刷新请求
@@ -1225,7 +1269,8 @@ class EmbyRefreshPlus(_PluginBase):
                 clean["saved_at"] = time.time()
                 self._last_requests.pop(key, None)  # 更新已有路径时移到最新
                 self._last_requests[key] = clean
-            self._last_requests = self._prune_last_requests(self._last_requests)
+            self._last_requests = self._prune_last_requests(
+                self._last_requests, retention_days=self._retention_days)
             payload = dict(self._last_requests)
         try:
             self.save_data(self._LAST_KEY, payload)
@@ -1629,9 +1674,9 @@ class EmbyRefreshPlus(_PluginBase):
         return bool(response)
 
     def _recent_events(self, limit: int = _RECENT_DISPLAY_LIMIT) -> list[dict]:
-        """读取最近事件记录（最新在前，只含近一个月）。
+        """读取最近事件记录（最新在前，只含保留天数内）。
 
-        :param limit: 最多返回条数（展示上限，持久化保留近一个月）
+        :param limit: 最多返回条数（展示上限，持久化按保留天数留存）
         :return: 事件列表
         """
         try:
@@ -1640,7 +1685,8 @@ class EmbyRefreshPlus(_PluginBase):
             records = []
         if not isinstance(records, list):
             return []
-        records = self._prune_recent_records(records)
+        records = self._prune_recent_records(
+            records, retention_days=self._retention_days)
         return list(reversed(records))[:max(1, int(limit))]
 
     def _record_event(self, request: dict, method: str, ok: bool, detail: str = "") -> None:
@@ -1665,7 +1711,8 @@ class EmbyRefreshPlus(_PluginBase):
             "ok": bool(ok),
             "detail": detail,
         })
-        records = self._prune_recent_records(records)
+        records = self._prune_recent_records(
+            records, retention_days=self._retention_days)
         try:
             self.save_data(self._RECENT_KEY, records)
         except Exception as err:  # noqa: BLE001 - 记录失败不影响刷新

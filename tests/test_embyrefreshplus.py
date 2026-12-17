@@ -77,7 +77,7 @@ EmbyRefreshPlus = _mod.EmbyRefreshPlus
 
 
 def test_version_and_icon():
-    assert EmbyRefreshPlus.plugin_version == "1.8.6"
+    assert EmbyRefreshPlus.plugin_version == "1.8.7"
     # 裸文件名会从 MP 内置图标库取图显示拼图，必须是完整 raw URL
     assert EmbyRefreshPlus.plugin_icon == (
         "https://raw.githubusercontent.com/TheOne-668/MP-EmbyRefreshPlus/main/embyrefreshplus.png"
@@ -245,3 +245,27 @@ def test_last_requests_retention_and_migration():
     kept = EmbyRefreshPlus._prune_last_requests(requests, now_epoch=now)
     assert list(kept) == ["/legacy", "/new"]
     assert kept["/legacy"]["saved_at"] == now
+
+
+def test_retention_days_configurable():
+    """历史保留天数可设置：默认 30，范围 1–365，非法值回退 30。"""
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    norm = EmbyRefreshPlus._normalize_retention_days
+    assert norm(7) == 7 and norm("90") == 90
+    assert norm(0) == 1 and norm(9999) == 365
+    assert norm(None) == 30 and norm("abc") == 30
+    plugin = EmbyRefreshPlus()
+    now = datetime.now(ZoneInfo("Asia/Shanghai"))
+    records = [{"at": (now - timedelta(days=d)).strftime("%Y-%m-%d %H:%M:%S"),
+                "path": f"/d{d}", "method": "路径映射", "ok": True}
+               for d in (10, 3)]
+    plugin.save_data(EmbyRefreshPlus._RECENT_KEY, records)
+    plugin.init_plugin({"enabled": True, "retention_days": 7})
+    assert plugin._retention_days == 7
+    assert [r["path"] for r in plugin._data[EmbyRefreshPlus._RECENT_KEY]] == ["/d3"]
+    assert plugin._api_status().data["retention_days"] == 7
+    _form, defaults = plugin.get_form()
+    assert defaults["retention_days"] == 30
+    assert "历史保留（天）" in str(_form)
+    plugin.stop_service()
