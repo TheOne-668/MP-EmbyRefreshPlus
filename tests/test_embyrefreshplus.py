@@ -1,0 +1,154 @@
+"""EmbyRefreshPlus 纯逻辑单测：不依赖 MoviePilot 运行时，app.* 全部打桩。"""
+import importlib.util
+import pathlib
+import sys
+import types
+
+
+def _stub(name, **attrs):
+    mod = types.ModuleType(name)
+    for key, value in attrs.items():
+        setattr(mod, key, value)
+    sys.modules[name] = mod
+    return mod
+
+
+class _PluginBase:
+    def __init__(self):
+        self._data = {}
+
+    def get_data(self, key):
+        return self._data.get(key)
+
+    def save_data(self, key, value):
+        self._data[key] = value
+
+    def get_config(self):
+        return {}
+
+    def update_config(self, config):
+        pass
+
+    def post_message(self, **kwargs):
+        pass
+
+
+class _EventManager:
+    def register(self, _event_type):
+        def deco(fn):
+            return fn
+        return deco
+
+
+class _Logger:
+    def __getattr__(self, _name):
+        return lambda *a, **k: None
+
+
+_stub("app")
+_stub("app.application")
+_stub("app.application.mediaserver", MediaServerHelper=object,
+      get_mediaserver_configs=lambda: [])
+_stub("app.core")
+_stub("app.core.event", Event=object, eventmanager=_EventManager())
+_stub("app.log", logger=_Logger())
+_stub("app.modules")
+_stub("app.modules.emby")
+_stub("app.modules.emby.emby", Emby=object)
+_stub("app.plugins", _PluginBase=_PluginBase)
+_stub("app.schemas", TransferInfo=dict)
+_stub("app.schemas.types",
+      EventType=types.SimpleNamespace(TransferComplete="tc", PluginAction="pa"),
+      MessageType=types.SimpleNamespace(Plugin="plugin"))
+_stub("app.sdk")
+_stub("app.sdk.network", RequestUtils=object)
+
+_PLUGIN = pathlib.Path(__file__).resolve().parents[1] / "plugins.v3" / "embyrefreshplus" / "__init__.py"
+_spec = importlib.util.spec_from_file_location("embyrefreshplus", _PLUGIN)
+_mod = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_mod)
+EmbyRefreshPlus = _mod.EmbyRefreshPlus
+
+
+def test_version_and_icon():
+    assert EmbyRefreshPlus.plugin_version == "1.7.1"
+    assert EmbyRefreshPlus.plugin_icon == "embyrefreshplus.png"
+    assert (_PLUGIN.parent / "embyrefreshplus.png").exists()
+
+
+def test_parse_mappings_longest_first():
+    mappings = EmbyRefreshPlus._parse_mappings(
+        "# 注释\n/downloads/a => /media\n/downloads/a/b -> /media/b\n坏行\n")
+    assert mappings == [("/downloads/a/b", "/media/b"), ("/downloads/a", "/media")]
+
+
+def test_map_path():
+    plugin = EmbyRefreshPlus()
+    plugin._path_mappings = EmbyRefreshPlus._parse_mappings("/downloads/a => /media")
+    assert plugin._map_path("/downloads/a/剧/Season 01") == "/media/剧/Season 01"
+    assert plugin._map_path("/other") == ""
+
+
+def test_debounce_wait():
+    wait = EmbyRefreshPlus._debounce_wait
+    assert wait(10, 0, 60) == 10
+    assert wait(10, 55, 60) == 5
+    assert wait(10, 70, 60) == 0
+
+
+def test_retry_delay():
+    assert [EmbyRefreshPlus._retry_delay(i) for i in range(4)] == [60, 300, 900, None]
+
+
+def test_match_identity_tmdb_wins():
+    items = [
+        {"Id": "1", "Name": "改名剧", "ProductionYear": 1999,
+         "ProviderIds": {"Tmdb": "123"}, "Path": "/media/改名剧"},
+        {"Id": "2", "Name": "同名剧", "ProductionYear": 2024,
+         "ProviderIds": {"Tmdb": "999"}, "Path": "/media/同名剧"},
+    ]
+    targets = EmbyRefreshPlus._match_identity_items(items, "同名剧", "2024", "123")
+    assert [t["item_id"] for t in targets] == ["1"]
+
+
+def test_match_identity_title_year():
+    items = [
+        {"Id": "1", "Name": "剧", "ProductionYear": 2023, "Path": "/a"},
+        {"Id": "2", "Name": "剧", "ProductionYear": 2024, "Path": "/b"},
+        {"Id": "3", "Name": "别的", "ProductionYear": 2024, "Path": "/c"},
+    ]
+    targets = EmbyRefreshPlus._match_identity_items(items, "剧", "2024", "")
+    assert [t["item_id"] for t in targets] == ["2"]
+
+
+def test_retry_queue_persist_and_exhaust():
+    plugin = EmbyRefreshPlus()
+    plugin._enabled = True
+    request = {"path": "/downloads/a", "title": "剧", "type": "电视剧"}
+    plugin._enqueue_retry("示例Emby", request, "测试失败")
+    assert len(plugin._retry_queue) == 1
+    entry = plugin._retry_queue[0]
+    assert entry["kind"] == "retry"
+    assert entry["request"]["_attempt"] == 1
+    assert plugin._data[EmbyRefreshPlus._RETRY_KEY] == plugin._retry_queue
+    # 同路径重复排队只保留一条
+    plugin._enqueue_retry("示例Emby", request, "再次失败")
+    assert len(plugin._retry_queue) == 1
+    # 次数用完记异常、不再入队
+    plugin._retry_queue.clear()
+    plugin._enqueue_retry("示例Emby", {**request, "_attempt": 3}, "最后失败")
+    assert plugin._retry_queue == []
+    recent = plugin._data[EmbyRefreshPlus._RECENT_KEY]
+    assert recent[-1]["method"] == "异常"
+    plugin.stop_service()
+
+
+def test_verify_skips_without_identity():
+    plugin = EmbyRefreshPlus()
+    plugin._enabled = True
+    plugin._schedule_verify("s", {"path": "/downloads/a", "title": "", "type": ""})
+    assert plugin._retry_queue == []
+    plugin._schedule_verify("s", {"path": "/downloads/a", "title": "剧", "type": "电视剧"})
+    assert len(plugin._retry_queue) == 1
+    assert plugin._retry_queue[0]["kind"] == "verify"
+    plugin.stop_service()
