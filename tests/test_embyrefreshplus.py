@@ -77,8 +77,11 @@ EmbyRefreshPlus = _mod.EmbyRefreshPlus
 
 
 def test_version_and_icon():
-    assert EmbyRefreshPlus.plugin_version == "1.8.5"
-    assert EmbyRefreshPlus.plugin_icon == "embyrefreshplus.png"
+    assert EmbyRefreshPlus.plugin_version == "1.8.6"
+    # 裸文件名会从 MP 内置图标库取图显示拼图，必须是完整 raw URL
+    assert EmbyRefreshPlus.plugin_icon == (
+        "https://raw.githubusercontent.com/TheOne-668/MP-EmbyRefreshPlus/main/embyrefreshplus.png"
+    )
     assert (_PLUGIN.parent / "embyrefreshplus.png").exists()
 
 
