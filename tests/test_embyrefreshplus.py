@@ -77,7 +77,7 @@ EmbyRefreshPlus = _mod.EmbyRefreshPlus
 
 
 def test_version_and_icon():
-    assert EmbyRefreshPlus.plugin_version == "1.8.2"
+    assert EmbyRefreshPlus.plugin_version == "1.8.3"
     assert EmbyRefreshPlus.plugin_icon == "embyrefreshplus.png"
     assert (_PLUGIN.parent / "embyrefreshplus.png").exists()
 
@@ -125,6 +125,30 @@ def test_match_identity_title_year():
     ]
     targets = EmbyRefreshPlus._match_identity_items(items, "剧", "2024", "")
     assert [t["item_id"] for t in targets] == ["2"]
+
+
+def test_identity_search_title_from_folder_not_filename():
+    """整理事件 title 是源文件名，回查搜索标题必须取整理目录名。"""
+    request = {
+        "path": "/downloads/影视中心（已整理）/07-国漫/妖神记 (2017) {tmdb=76806}/Season 01",
+        "title": "妖神记.第一季.Tales.of.Demons.and.Gods.2017.S01E389.2160p.WEB-DL.HEVC.AAC-ZmWeb.mp4",
+    }
+    assert EmbyRefreshPlus._identity_search_title(request) == "妖神记"
+    movie = {
+        "path": "/downloads/影视中心（已整理）/04-华语电影/白鹿原 (2012) {tmdb=139162}",
+        "title": "白鹿原.White.Deer.Plain.2012.HDR.2160p.WEB-DL.mkv",
+    }
+    assert EmbyRefreshPlus._identity_search_title(movie) == "白鹿原"
+
+
+def test_identity_params_tmdb_direct():
+    """有 TMDB ID 时按 ProviderId 精确查，不带 SearchTerm 过滤。"""
+    params = EmbyRefreshPlus._identity_params("Series", "妖神记", "76806")
+    assert params["AnyProviderIdEquals"] == "tmdb.76806"
+    assert "SearchTerm" not in params
+    params = EmbyRefreshPlus._identity_params("Movie", "白鹿原", "")
+    assert params["SearchTerm"] == "白鹿原"
+    assert "AnyProviderIdEquals" not in params
 
 
 def test_retry_queue_persist_and_exhaust():

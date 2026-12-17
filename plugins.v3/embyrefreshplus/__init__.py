@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import threading
 import time
 from datetime import datetime
@@ -29,7 +30,7 @@ class EmbyRefreshPlus(_PluginBase):
         "其次按媒体身份取条目自身路径，都不依赖全库扫描。"
     )
     plugin_icon = "embyrefreshplus.png"
-    plugin_version = "1.8.2"
+    plugin_version = "1.8.3"
     plugin_author = "TheOne-668"
     author_url = "https://github.com/TheOne-668"
     plugin_config_prefix = "embyrefreshplus_"
@@ -1138,30 +1139,74 @@ class EmbyRefreshPlus(_PluginBase):
         :param request: 刷新请求
         :return: 目标列表[{'label', 'item_id', 'path'}]
         """
-        title = str(request.get("title") or "").strip()
         kind = str(request.get("type") or "")
         include = {"电视剧": "Series", "电影": "Movie"}.get(kind)
-        if not title or not include or not emby._host or not emby._apikey:
+        source = str(request.get("media_source") or "")
+        tmdb = str(request.get("media_id") or "") if source == "themoviedb" else ""
+        # 整理事件的 title 是源文件名（如「妖神记....S01E389....mp4」），
+        # 拿它当 SearchTerm 搜 Emby 永远搜不到，回查会误判未入库、重试堆积。
+        # 有 TMDB ID 时直接按 ProviderId 查；没有时用整理目录名（剧名）搜。
+        title = self._identity_search_title(request)
+        if (not title and not tmdb) or not include or not emby._host or not emby._apikey:
             return []
-        params = {
-            "IncludeItemTypes": include,
-            "Fields": "ProductionYear,ProviderIds,Path",
-            "Recursive": "true",
-            "SearchTerm": title,
-            "Limit": 20,
-            "IncludeSearchTypes": "false",
-            "api_key": emby._apikey,
-        }
+        params = self._identity_params(include, title, tmdb)
+        params["api_key"] = emby._apikey
         try:
             res = RequestUtils(timeout=15).get_res(f"{emby._host}emby/Items", params=params)
             items = (res.json() or {}).get("Items") if res else None
         except Exception as err:  # noqa: BLE001 - 查询失败时退回路径匹配
             logger.warning(f"[EmbyRefreshPlus] 媒体身份查询失败：{err}")
             return []
-        source = str(request.get("media_source") or "")
-        tmdb = str(request.get("media_id") or "") if source == "themoviedb" else ""
         year = str(request.get("year") or "")
         return self._match_identity_items(items or [], title, year, tmdb)
+
+    @staticmethod
+    def _identity_search_title(request: dict) -> str:
+        """从整理目录名提取可搜索的剧名/片名。
+
+        目录形如「妖神记 (2017) {tmdb=76806}/Season 01」或电影目录
+        「白鹿原 (2012) {tmdb=139162}」，剥掉年份与 tmdb 标记即是标题；
+        目录不符合这个形态时退回事件 title（但它可能是源文件名）。
+
+        :param request: 刷新请求
+        :return: 搜索标题；提取不到时为空字符串
+        """
+        path = Path(str(request.get("path") or ""))
+        folder = path.parent.name if path.name.lower().startswith("season") else path.name
+        match = re.match(r"^(.*?)\s*(?:\(\d{4}\))?\s*(?:\{tmdb[=-]\d+\})?\s*$", folder)
+        derived = (match.group(1) if match else folder).strip()
+        if derived and ("{tmdb" in folder or re.search(r"\(\d{4}\)\s*$", folder)):
+            return derived
+        title = str(request.get("title") or "").strip()
+        # 源文件名带视频扩展名，不能当标题搜
+        if re.search(r"\.(mkv|mp4|avi|mov|wmv|flv|ts|m2ts|iso|strm)$", title, re.I):
+            return derived
+        return title or derived
+
+    @staticmethod
+    def _identity_params(include: str, title: str, tmdb: str) -> dict:
+        """构造 Emby /Items 身份查询参数。
+
+        有 TMDB ID 时用 AnyProviderIdEquals 精确查（实测 Emby 支持
+        ``tmdb.<id>`` 形态），不再带 SearchTerm，避免标题对不上把条目过滤掉。
+
+        :param include: IncludeItemTypes（Series/Movie）
+        :param title: 搜索标题
+        :param tmdb: TMDB ID；为空时按标题搜
+        :return: 查询参数（不含 api_key）
+        """
+        params = {
+            "IncludeItemTypes": include,
+            "Fields": "ProductionYear,ProviderIds,Path",
+            "Recursive": "true",
+            "Limit": 20,
+            "IncludeSearchTypes": "false",
+        }
+        if tmdb:
+            params["AnyProviderIdEquals"] = f"tmdb.{tmdb}"
+        else:
+            params["SearchTerm"] = title
+        return params
 
     @staticmethod
     def _match_identity_items(items: list, title: str, year: str, tmdb: str) -> list[dict]:
@@ -1248,7 +1293,9 @@ class EmbyRefreshPlus(_PluginBase):
         :param server_name: Emby 服务器名
         :param request: 刷新请求
         """
-        if not str(request.get("title") or "").strip() or not str(request.get("type") or ""):
+        if (not str(request.get("title") or "").strip()
+                and not str(request.get("media_id") or "").strip()) \
+                or not str(request.get("type") or ""):
             logger.info(f"[EmbyRefreshPlus] 无媒体身份，跳过入库回查：{request.get('path')}")
             return
         self._queue_entry(server_name, dict(request), "verify",
