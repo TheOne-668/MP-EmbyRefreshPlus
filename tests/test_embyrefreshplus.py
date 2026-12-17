@@ -77,7 +77,7 @@ EmbyRefreshPlus = _mod.EmbyRefreshPlus
 
 
 def test_version_and_icon():
-    assert EmbyRefreshPlus.plugin_version == "1.8.3"
+    assert EmbyRefreshPlus.plugin_version == "1.8.5"
     assert EmbyRefreshPlus.plugin_icon == "embyrefreshplus.png"
     assert (_PLUGIN.parent / "embyrefreshplus.png").exists()
 
@@ -196,3 +196,49 @@ def test_api_envelope_only_three_fields():
         assert isinstance(resp.success, bool) and isinstance(resp.message, str)
     assert plugin._api_test_mapping(
         "/downloads/影视中心（已整理）/07-国漫/x").data["mapped"] == "/media/07-国漫/x"
+
+
+def test_test_mapping_button_no_page_refresh():
+    """测试映射按钮不能走 events：那会弹全屏遮罩+整页重渲染（闪烁）。
+
+    改 html 内嵌按钮原地 fetch、结果写回旁边的 span。
+    """
+    btn = EmbyRefreshPlus._test_mapping_button('/downloads/a"b/剧')
+    assert "events" not in btn
+    assert "test_mapping?path=" in btn["html"]
+    assert "nextElementSibling" in btn["html"]
+    assert 'data-path="/downloads/a&quot;b/剧"' in btn["html"]
+
+
+def test_retention_keeps_last_month_not_just_20():
+    """持久化按时间保留近一个月：一个月内超过 100 条也不截断，展示只给最近 100。"""
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    plugin = EmbyRefreshPlus()
+    now = datetime.now(ZoneInfo("Asia/Shanghai"))
+    records = [{"at": (now - timedelta(days=31)).strftime("%Y-%m-%d %H:%M:%S"),
+                "path": "/old", "method": "路径映射", "ok": True}]
+    records += [{"at": (now - timedelta(days=29, minutes=200 - i)).strftime(
+        "%Y-%m-%d %H:%M:%S"), "path": f"/p{i}", "method": "路径映射", "ok": True}
+        for i in range(150)]
+    plugin.save_data(EmbyRefreshPlus._RECENT_KEY, records)
+    plugin._record_event({"path": "/new"}, "路径映射", True)
+    saved = plugin._data[EmbyRefreshPlus._RECENT_KEY]
+    assert len(saved) == 151  # 31 天前的清掉，29 天前的 150 条全保留
+    assert saved[-1]["path"] == "/new"
+    assert len(plugin._recent_events()) == 100  # 展示上限 100
+    assert plugin._recent_events()[0]["path"] == "/new"
+
+
+def test_last_requests_retention_and_migration():
+    """刷新请求近一个月保留；旧条目无 saved_at 时补戳不直接丢。"""
+    import time as _time
+    now = _time.time()
+    requests = {
+        "/old": {"path": "/old", "saved_at": now - 31 * 86400},
+        "/legacy": {"path": "/legacy"},
+        "/new": {"path": "/new", "saved_at": now - 29 * 86400},
+    }
+    kept = EmbyRefreshPlus._prune_last_requests(requests, now_epoch=now)
+    assert list(kept) == ["/legacy", "/new"]
+    assert kept["/legacy"]["saved_at"] == now

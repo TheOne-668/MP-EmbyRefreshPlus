@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import re
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
@@ -30,22 +31,27 @@ class EmbyRefreshPlus(_PluginBase):
         "其次按媒体身份取条目自身路径，都不依赖全库扫描。"
     )
     plugin_icon = "embyrefreshplus.png"
-    plugin_version = "1.8.3"
+    plugin_version = "1.8.5"
     plugin_author = "TheOne-668"
     author_url = "https://github.com/TheOne-668"
     plugin_config_prefix = "embyrefreshplus_"
     plugin_order = 15
     auth_level = 1
 
-    # 最近事件保留条数：页面只展示这些，够判断近期链路是否正常
-    _RECENT_LIMIT = 20
+    # 持久化保留近一个月（30 天）：批量整理一次几十集，20 条很快被冲掉；
+    # 每条只有路径/时间/结果几百字节，一个月几百条也就几百 KB。
+    _RETENTION_DAYS = 30
+    # 防失控安全上限：正常由时间决定保留量，异常刷屏时不让插件数据无限涨
+    _RECENT_LIMIT = 1000
+    # 页面/接口只展示最近 100 条，避免一个月事件全渲染拖慢详情页
+    _RECENT_DISPLAY_LIMIT = 100
     # 手动刷新命令对应的动作标识
     _ACTION_REFRESH = "emby_refresh_now"
     # 最近事件在插件数据里的键名
     _RECENT_KEY = "recent_events_v1"
     # 最近处理过的刷新请求：持久化保存，插件重载后可继续重放
     _LAST_KEY = "last_requests_v1"
-    _LAST_LIMIT = 20
+    _LAST_LIMIT = 1000
     # 失败重试 / 回查队列：持久化保存，插件重载或 MP 重启后继续
     _RETRY_KEY = "retry_queue_v1"
     # 最近一次测试映射结果：详情页按钮无弹窗，结果存这里回显到页面
@@ -79,6 +85,65 @@ class EmbyRefreshPlus(_PluginBase):
         self._generation = 0
         self._last_test: dict[str, Any] = {}
 
+    @classmethod
+    def _prune_recent_records(cls, records: list,
+                              now: Optional[datetime] = None) -> list[dict]:
+        """按时间保留近一个月事件，另加安全上限防失控。
+
+        :param records: 持久化事件列表（旧在前、新在后）
+        :param now: 当前时间（上海时区），测试可注入
+        :return: 保留下来的事件列表
+        """
+        now = now or datetime.now(ZoneInfo("Asia/Shanghai"))
+        cutoff = now - timedelta(days=cls._RETENTION_DAYS)
+        kept = []
+        for item in records:
+            if not isinstance(item, dict):
+                continue
+            try:
+                at = datetime.strptime(str(item.get("at") or ""),
+                                       "%Y-%m-%d %H:%M:%S").replace(
+                                           tzinfo=ZoneInfo("Asia/Shanghai"))
+            except ValueError:
+                kept.append(item)  # 时间解析不了的不误删，靠安全上限兜底
+                continue
+            if at >= cutoff:
+                kept.append(item)
+        return kept[-cls._RECENT_LIMIT:]
+
+    @classmethod
+    def _prune_last_requests(cls, requests: dict,
+                             now_epoch: Optional[float] = None) -> dict:
+        """按时间保留近一个月刷新请求，另加安全上限防失控。
+
+        旧版本条目没有 saved_at：首次加载时按当前时间补戳，
+        从升级起再保留一个月，不直接丢掉可重放记录。
+
+        :param requests: 路径 -> 请求 的持久化字典
+        :param now_epoch: 当前 epoch 秒，测试可注入
+        :return: 保留下来的请求字典（旧在前、新在后）
+        """
+        now_epoch = time.time() if now_epoch is None else now_epoch
+        cutoff = now_epoch - cls._RETENTION_DAYS * 86400
+        kept: dict[str, dict[str, Any]] = {}
+        for key, value in requests.items():
+            if not isinstance(value, dict):
+                continue
+            item = dict(value)
+            try:
+                saved_at = float(item.get("saved_at") or 0)
+            except (TypeError, ValueError):
+                saved_at = 0
+            if not saved_at:
+                saved_at = now_epoch
+                item["saved_at"] = saved_at
+            if saved_at >= cutoff:
+                kept[str(key)] = item
+        if len(kept) > cls._LAST_LIMIT:
+            keep = list(kept.keys())[-cls._LAST_LIMIT:]
+            kept = {key: kept[key] for key in keep}
+        return kept
+
     def init_plugin(self, config: Optional[dict] = None) -> None:
         """读取配置并复位运行状态。
 
@@ -108,9 +173,21 @@ class EmbyRefreshPlus(_PluginBase):
         # 恢复上次处理过的刷新请求：插件重载后按钮仍能重放，而不是直接报「没有可刷新的路径」
         saved_requests = self.get_data(self._LAST_KEY) or {}
         if isinstance(saved_requests, dict):
-            self._last_requests = {str(key): dict(value)
-                                   for key, value in saved_requests.items()
-                                   if isinstance(value, dict)}
+            self._last_requests = self._prune_last_requests(saved_requests)
+            if self._last_requests != saved_requests:
+                try:
+                    self.save_data(self._LAST_KEY, dict(self._last_requests))
+                except Exception as err:  # noqa: BLE001
+                    logger.warning(f"[EmbyRefreshPlus] 清理过期刷新请求失败：{err}")
+        # 最近事件同样在加载时清掉一个月前的，页面统计不含过期记录
+        saved_recent = self.get_data(self._RECENT_KEY) or []
+        if isinstance(saved_recent, list):
+            pruned_recent = self._prune_recent_records(saved_recent)
+            if pruned_recent != saved_recent:
+                try:
+                    self.save_data(self._RECENT_KEY, pruned_recent)
+                except Exception as err:  # noqa: BLE001
+                    logger.warning(f"[EmbyRefreshPlus] 清理过期最近事件失败：{err}")
         # 恢复失败重试 / 回查队列：上次没刷成或没回查完的，这次继续
         saved_queue = self.get_data(self._RETRY_KEY) or []
         if isinstance(saved_queue, list):
@@ -200,7 +277,10 @@ class EmbyRefreshPlus(_PluginBase):
             "pending": sum(len(items) for items in self._pending.values()),
             "retry_queue": len(self._retry_queue),
             "queue": self._queue_snapshot(),
-            "recent": self._recent_events(limit=self._RECENT_LIMIT),
+            "retention_days": self._RETENTION_DAYS,
+            "recent_total": len(self._prune_recent_records(
+                self.get_data(self._RECENT_KEY) or [])),
+            "recent": self._recent_events(limit=self._RECENT_DISPLAY_LIMIT),
         })
 
     def _api_refresh(self, path: str = "") -> Response:
@@ -303,12 +383,64 @@ class EmbyRefreshPlus(_PluginBase):
         return {"click": {"api": f"plugin/EmbyRefreshPlus{endpoint}",
                           "method": method, "params": params or {}}}
 
+    @staticmethod
+    def _test_mapping_button(path: str, label: str = "测试映射",
+                             small: bool = False) -> dict:
+        """测试映射按钮：原地请求、原地显示结果，不走 events 整页刷新。
+
+        PageRender 的 events 点击会先弹全屏「正在处理...」遮罩、再整页
+        重拉 get_page 重渲染，视觉上就是闪一下（哥哥 2026-12-17 反馈）。
+        测试映射是纯查询、不改变页面状态，没必要整页刷新：改用 html
+        内嵌按钮自己 fetch 接口，结果写回按钮旁的 span，页面不动。
+        令牌读取与设置页「立即刷新」同一套（pinia auth store / cookie）。
+        """
+        js = (
+            "var b=this,s=b.nextElementSibling,t='';"
+            "function tok(v){if(!v)return '';try{var o=JSON.parse(v);"
+            "var k=o&&(o.token||(o.state&&o.state.token));"
+            "if(k)return String(k);}catch(e){}return '';}"
+            "try{for(var i=0;i<localStorage.length;i++){"
+            "var x=tok(localStorage.getItem(localStorage.key(i)));"
+            "if(x){t=x;break;}}}catch(e){}"
+            "try{var m=document.cookie.match("
+            "/(?:^|; )(?:token|jwt_token|access_token)=([^;]+)/);"
+            "if(!t&&m)t=decodeURIComponent(m[1]);}catch(e){}"
+            "var old=b.textContent;b.disabled=true;b.textContent='测试中…';"
+            "var h={};if(t)h.Authorization='Bearer '+t;"
+            "fetch('/api/v1/plugin/EmbyRefreshPlus/test_mapping?path='"
+            "+encodeURIComponent(b.dataset.path||''),"
+            "{headers:h,credentials:'include'})"
+            ".then(function(r){return r.json();})"
+            ".then(function(d){s.textContent=(d&&d.message)||'测试完成';})"
+            ".catch(function(e){s.textContent='测试失败：'+e;})"
+            ".finally(function(){b.disabled=false;b.textContent=old;});"
+        )
+        padding = "5px 14px" if small else "8px 18px"
+        font = "13px" if small else "14px"
+        return {
+            "component": "span",
+            "props": {"style": "display:inline-flex;align-items:center;"
+                               "flex-wrap:wrap;gap:8px;margin-right:8px"},
+            "html": (
+                f'<button type="button" data-path="{html.escape(path, quote=True)}" '
+                f'onclick="{html.escape(js, quote=True)}" '
+                f'style="padding:{padding};border:0;border-radius:999px;'
+                f'background:rgba(124,92,255,.22);color:#c4b5fd;'
+                f'font-size:{font};font-weight:500;cursor:pointer">'
+                f'{html.escape(label)}</button>'
+                '<span style="font-size:13px;opacity:.85;'
+                'word-break:break-all"></span>'
+            ),
+        }
+
     def get_page(self) -> Optional[list[dict]]:
         """返回插件详情页：状态总览、流程、手动操作、队列与可筛选事件。
 
         :return: Vuetify JSON 页面内容
         """
-        recent = self._recent_events(limit=self._RECENT_LIMIT)
+        recent = self._recent_events(limit=self._RECENT_DISPLAY_LIMIT)
+        recent_total = len(self._prune_recent_records(
+            self.get_data(self._RECENT_KEY) or []))
         ok_count = sum(1 for item in recent if item.get("ok"))
         verify_count = sum(1 for item in recent if "回查" in str(item.get("method") or ""))
         retry_count = sum(1 for item in recent
@@ -369,7 +501,7 @@ class EmbyRefreshPlus(_PluginBase):
                 {"component": "VCardText", "content": [
                     {"component": "div", "props": {"class": "mb-3"}, "content": flow},
                     {"component": "VRow", "props": {"dense": True}, "content": [
-                        stat(str(len(recent)), "最近事件"),
+                        stat(str(recent_total), f"近{self._RETENTION_DAYS}天事件"),
                         stat(str(ok_count), "成功", "#30d158"),
                         stat(str(len(self._retry_queue)), "重试 / 回查队列",
                              "#ff9f0a" if self._retry_queue else ""),
@@ -397,12 +529,7 @@ class EmbyRefreshPlus(_PluginBase):
                      "props": {"class": "text-body-2 mb-3",
                                "style": "word-break:break-all"},
                      "text": f"最近整理路径：{recent_path or '暂无整理记录'}"},
-                    {"component": "VBtn",
-                     "props": {"variant": "tonal", "class": "mr-2",
-                               "prependIcon": "mdi-map-marker-check-outline"},
-                     "events": self._event("/test_mapping", "get",
-                                           {"path": recent_path}),
-                     "text": "测试映射"},
+                    self._test_mapping_button(recent_path),
                     {"component": "VBtn",
                      "props": {"color": "primary", "variant": "flat",
                                "prependIcon": "mdi-refresh"},
@@ -506,10 +633,8 @@ class EmbyRefreshPlus(_PluginBase):
                                    "variant": "flat", "class": "mr-2"},
                          "events": self._event("/refresh", "post", {"path": path}),
                          "text": "重刷这一条"},
-                        {"component": "VBtn",
-                         "props": {"size": "small", "variant": "tonal"},
-                         "events": self._event("/test_mapping", "get", {"path": path}),
-                         "text": "测试这一条的映射"},
+                        self._test_mapping_button(path, "测试这一条的映射",
+                                                  small=True),
                     ]},
                 ],
             }
@@ -531,7 +656,7 @@ class EmbyRefreshPlus(_PluginBase):
                 {"component": "VCardTitle", "text": "最近事件"},
                 {"component": "VCardText", "content": [
                     {"component": "div", "props": {"class": "mb-2"}, "content": [
-                        chip(f"全部 {len(recent)}"),
+                        chip(f"展示最近 {len(recent)} / 近{self._RETENTION_DAYS}天共 {recent_total}"),
                         chip(f"成功 {ok_count}", "success"),
                         chip(f"回查 {verify_count}", "info"),
                         chip(f"重试 / 异常 {retry_count}",
@@ -957,7 +1082,12 @@ class EmbyRefreshPlus(_PluginBase):
                 self._timers.clear()
                 self._timer_tokens.clear()
             if not requests:
-                requests = [dict(item) for item in self._last_requests.values()]
+                # 持久化保留近一个月后不能整月重放：只重放最近一次整理
+                with self._lock:
+                    self._last_requests = self._prune_last_requests(
+                        self._last_requests)
+                    last = list(self._last_requests.values())[-1:]
+                requests = [dict(item) for item in last]
         if not requests or not self._servers:
             return []
         results: list[dict[str, Any]] = []
@@ -1077,8 +1207,8 @@ class EmbyRefreshPlus(_PluginBase):
     def _remember_requests(self, requests: list[dict[str, Any]]) -> None:
         """记住最近处理过的刷新请求，供插件重载后重放。
 
-        只保留最近 ``_LAST_LIMIT`` 条，超出时淘汰最旧的；
-        记录写入插件数据，重载后由 init_plugin 恢复。
+        按时间保留近一个月（另加安全上限），记录写入插件数据，
+        重载后由 init_plugin 恢复。
 
         :param requests: 本次处理过的刷新请求
         """
@@ -1090,10 +1220,10 @@ class EmbyRefreshPlus(_PluginBase):
                 if not key:
                     continue
                 clean = {k: v for k, v in request.items() if not k.startswith("_")}
+                clean["saved_at"] = time.time()
+                self._last_requests.pop(key, None)  # 更新已有路径时移到最新
                 self._last_requests[key] = clean
-            if len(self._last_requests) > self._LAST_LIMIT:
-                keep = list(self._last_requests.keys())[-self._LAST_LIMIT:]
-                self._last_requests = {key: self._last_requests[key] for key in keep}
+            self._last_requests = self._prune_last_requests(self._last_requests)
             payload = dict(self._last_requests)
         try:
             self.save_data(self._LAST_KEY, payload)
@@ -1496,10 +1626,10 @@ class EmbyRefreshPlus(_PluginBase):
         )
         return bool(response)
 
-    def _recent_events(self, limit: int = 20) -> list[dict]:
-        """读取最近事件记录（最新在前）。
+    def _recent_events(self, limit: int = _RECENT_DISPLAY_LIMIT) -> list[dict]:
+        """读取最近事件记录（最新在前，只含近一个月）。
 
-        :param limit: 最多返回条数
+        :param limit: 最多返回条数（展示上限，持久化保留近一个月）
         :return: 事件列表
         """
         try:
@@ -1508,6 +1638,7 @@ class EmbyRefreshPlus(_PluginBase):
             records = []
         if not isinstance(records, list):
             return []
+        records = self._prune_recent_records(records)
         return list(reversed(records))[:max(1, int(limit))]
 
     def _record_event(self, request: dict, method: str, ok: bool, detail: str = "") -> None:
@@ -1532,7 +1663,7 @@ class EmbyRefreshPlus(_PluginBase):
             "ok": bool(ok),
             "detail": detail,
         })
-        del records[:-self._RECENT_LIMIT]
+        records = self._prune_recent_records(records)
         try:
             self.save_data(self._RECENT_KEY, records)
         except Exception as err:  # noqa: BLE001 - 记录失败不影响刷新
