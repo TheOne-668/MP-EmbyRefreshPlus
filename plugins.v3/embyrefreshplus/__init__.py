@@ -29,11 +29,13 @@ class EmbyRefreshPlus(_PluginBase):
     plugin_desc = (
         "整理完成后通知 Emby 重扫对应目录：优先用配置的路径映射，"
         "其次按媒体身份取条目自身路径，都不依赖全库扫描。"
+        "外部插件（如 MpTtdLink 的 CD2 搬运监测）也可经批量精准"
+        "刷新接口统一通知 Emby（Created/Deleted），不各刷各的。"
     )
     # 裸文件名会被 MP 前端从内置图标库 /plugin_icon/ 取，定制图不在里面会显示默认拼图；
     # 必须给完整 raw URL（仓库根目录图标），前端对 http 开头原样使用。
     plugin_icon = "https://raw.githubusercontent.com/TheOne-668/MP-EmbyRefreshPlus/main/embyrefreshplus.png"
-    plugin_version = "1.8.7"
+    plugin_version = "1.8.9"
     plugin_author = "TheOne-668"
     author_url = "https://github.com/TheOne-668"
     plugin_config_prefix = "embyrefreshplus_"
@@ -90,6 +92,11 @@ class EmbyRefreshPlus(_PluginBase):
         self._lock = threading.RLock()
         self._generation = 0
         self._last_test: dict[str, Any] = {}
+        # 1.8.8 外部精准刷新接口（MpTtdLink 等插件统一经此通知）
+        self._external_enabled = True
+        self._external_bypass_ignore = True
+        self._external_max_updates = 1000
+        self._external_item_refresh = True
 
     @classmethod
     def _normalize_retention_days(cls, value: Any) -> int:
@@ -195,6 +202,18 @@ class EmbyRefreshPlus(_PluginBase):
             paths = paths.splitlines()
         self._ignored_paths = [str(p).strip().rstrip("/") for p in paths if str(p).strip()]
         self._path_mappings = self._parse_mappings(config.get("path_mappings"))
+        self._external_enabled = bool(
+            config.get("external_refresh_enabled", True))
+        self._external_bypass_ignore = bool(
+            config.get("external_bypass_ignore", True))
+        try:
+            self._external_max_updates = max(
+                1, min(10000, int(config.get(
+                    "external_max_updates", 1000))))
+        except (TypeError, ValueError):
+            self._external_max_updates = 1000
+        self._external_item_refresh = bool(
+            config.get("external_item_refresh", True))
         # 恢复上次处理过的刷新请求：插件重载后按钮仍能重放，而不是直接报「没有可刷新的路径」
         saved_requests = self.get_data(self._LAST_KEY) or {}
         if isinstance(saved_requests, dict):
@@ -289,6 +308,14 @@ class EmbyRefreshPlus(_PluginBase):
                 "summary": "手动刷新",
                 "description": "立即通知 Emby 重扫；可传 path 指定目录，省略则重放最近一次整理",
             },
+            {
+                "path": "/refresh_paths",
+                "endpoint": self._api_refresh_paths,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "外部批量精准刷新",
+                "description": "供 MpTtdLink 等插件统一通知 Emby：updates=[{path, update_type: Created|Deleted|Modified}]，source 标来源；只刷指定路径不全库扫",
+            },
         ]
 
     def _api_status(self) -> Response:
@@ -309,6 +336,11 @@ class EmbyRefreshPlus(_PluginBase):
                 self.get_data(self._RECENT_KEY) or [],
                 retention_days=self._retention_days)),
             "recent": self._recent_events(limit=self._RECENT_DISPLAY_LIMIT),
+            "external_refresh_enabled": self._external_enabled,
+            "external_bypass_ignore": self._external_bypass_ignore,
+            "external_max_updates": self._external_max_updates,
+            "external_item_refresh": self._external_item_refresh,
+            "version": self.plugin_version,
         })
 
     def _api_refresh(self, path: str = "") -> Response:
@@ -323,6 +355,187 @@ class EmbyRefreshPlus(_PluginBase):
                         message="已通知 Emby 刷新" if ok else "没有可刷新的路径",
                         data={"results": results})
 
+
+    # ----- 1.8.8 外部批量精准刷新（统一通知入口）-----
+    _EXTERNAL_ACTION = "emby_refresh_paths"
+    _EXTERNAL_ACK_ACTION = "emby_refresh_paths_ack"
+
+    def _normalize_external_updates(
+            self, raw: Any) -> list[dict[str, str]]:
+        """校验外部更新清单：只认绝对路径 + Created/Deleted/
+        Modified，去重并限量；非法条目丢弃不报错。"""
+        out: list[dict[str, str]] = []
+        seen = set()
+        items = raw if isinstance(raw, (list, tuple)) else []
+        for item in items:
+            if isinstance(item, str):
+                path, utype = item, "Created"
+            elif isinstance(item, dict):
+                path = str(item.get("path") or item.get("Path") or "")
+                utype = str(item.get("update_type")
+                            or item.get("UpdateType") or "Created")
+            else:
+                continue
+            path = Path(path.strip()).as_posix() if path.strip() else ""
+            utype = utype.strip().capitalize()
+            if utype not in ("Created", "Deleted", "Modified"):
+                utype = "Created"
+            if not path.startswith("/") or ".." in path.split("/"):
+                continue
+            if (not self._external_bypass_ignore
+                    and self._is_ignored(path)):
+                continue
+            key = (path, utype)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({"Path": path, "UpdateType": utype})
+            if len(out) >= self._external_max_updates:
+                break
+        return out
+
+    def refresh_paths_external(
+            self, updates: Any, source: str = "",
+            server_name: str = "") -> dict[str, Any]:
+        """外部批量精准刷新核心：对选中 Emby 一次 Media/Updated
+        提交全部 Created/Deleted（只刷指定路径，绝不全库扫）。
+        返回 {ok, submitted, servers, detail}。"""
+        normalized = self._normalize_external_updates(updates)
+        result: dict[str, Any] = {
+            "ok": False, "submitted": len(normalized),
+            "servers": [], "detail": ""}
+        if not self._enabled:
+            result["detail"] = "EmbyRefreshPlus 未启用"
+            return result
+        if not self._external_enabled:
+            result["detail"] = "外部精准刷新接口未开启（配置页开启）"
+            return result
+        if not normalized:
+            result["detail"] = "无有效更新路径"
+            return result
+        servers = [server_name] if server_name else list(self._servers)
+        if not servers:
+            result["detail"] = "未配置 Emby 媒体服务器"
+            return result
+        created = sum(1 for u in normalized
+                      if u["UpdateType"] == "Created")
+        deleted = sum(1 for u in normalized
+                      if u["UpdateType"] == "Deleted")
+        for name in servers:
+            service = MediaServerHelper().get_services(
+                type_filter="emby", name_filters=[name]).get(name)
+            if not service or not isinstance(service.instance, Emby):
+                result["servers"].append(
+                    {"server": name, "ok": False,
+                     "detail": "无法取得 Emby 实例"})
+                continue
+            ok = self._notify_media_updated_batch(
+                service.instance, normalized)
+            # Media/Updated 对实时监控未就绪的挂载（如 CD2 FUSE）
+            # 可能 204 但不处理：再按最深媒体库位置逐目录刷新
+            # 条目，强制重扫该位置（Created 发现、Deleted 移除）。
+            refreshed = []
+            if self._external_item_refresh:
+                refreshed = self._refresh_external_locations(
+                    service.instance, normalized)
+            if refreshed:
+                ok = ok or any(x["ok"] for x in refreshed)
+            result["servers"].append(
+                {"server": name, "ok": bool(ok),
+                 "detail": f"Created {created}、Deleted {deleted}",
+                 "locations": refreshed})
+            self._record_event(
+                {"path": normalized[0]["Path"], "emby_path": "",
+                 "title": str(source or "外部插件")},
+                "外部精准刷新", bool(ok),
+                f"来源 {source or '外部'}，提交 {len(normalized)} 条"
+                f"（Created {created}、Deleted {deleted}）")
+            logger.info(
+                f"[EmbyRefreshPlus] 外部精准刷新：来源={source or '外部'}"
+                f" 服务器={name} 提交={len(normalized)}"
+                f"（Created {created}、Deleted {deleted}）"
+                f" 结果={'成功' if ok else '失败'}")
+        result["ok"] = any(x["ok"] for x in result["servers"])
+        result["detail"] = (
+            f"已提交 {len(normalized)} 条精准通知"
+            if result["ok"] else "Emby 未接受精准通知")
+        return result
+
+    def _api_refresh_paths(
+            self, payload: Optional[dict] = None,
+            updates: Any = None, source: str = "",
+            server: str = "") -> Response:
+        """POST /refresh_paths：外部插件/脚本批量精准刷新。"""
+        body = payload if isinstance(payload, dict) else {}
+        raw_updates = updates if updates is not None \
+            else body.get("updates")
+        if raw_updates is None and body.get("paths"):
+            raw_updates = body.get("paths")
+        result = self.refresh_paths_external(
+            raw_updates,
+            source=str(source or body.get("source") or ""),
+            server_name=str(server or body.get("server") or ""))
+        return Response(success=bool(result["ok"]),
+                        message=result["detail"], data=result)
+
+    # Emby 单批实际删除 >=10 条返回 500（2026-12-23 实证），
+    # 5 条分片稳定成功。
+    _EXTERNAL_BATCH_SIZE = 5
+
+    @classmethod
+    def _notify_media_updated_batch(
+            cls, emby: Emby, updates: list[dict[str, str]]) -> bool:
+        """Media/Updated 分片提交批量 Created/Deleted（每片 5 条）。"""
+        if not emby._host or not emby._apikey or not updates:
+            return False
+        all_ok = True
+        for i in range(0, len(updates), cls._EXTERNAL_BATCH_SIZE):
+            chunk = updates[i:i + cls._EXTERNAL_BATCH_SIZE]
+            try:
+                response = RequestUtils(timeout=30).post_res(
+                    f"{emby._host}emby/Library/Media/Updated",
+                    params={"api_key": emby._apikey},
+                    json={"Updates": chunk})
+            except Exception as err:  # noqa: BLE001
+                logger.warning(
+                    f"[EmbyRefreshPlus] 批量 Media/Updated 请求异常：{err}")
+                all_ok = False
+                continue
+            if response is None:
+                all_ok = False
+                continue
+            ok = response.status_code in (200, 204)
+            logger.info(
+                "[EmbyRefreshPlus] 批量 Media/Updated 返回状态码 "
+                f"{response.status_code}（{len(chunk)} 条）")
+            all_ok = all_ok and ok
+        return all_ok
+
+    def _refresh_external_locations(
+            self, emby: Emby,
+            updates: list[dict[str, str]]) -> list[dict[str, Any]]:
+        """按最深媒体库位置逐目录刷新条目（只刷命中位置）。
+
+        Media/Updated 依赖 Emby 实时监控处理，挂载监控未就绪时
+        204 也不扫描；条目刷新强制重扫该位置目录，Created 能
+        发现新文件、Deleted 能移除死条目。位置取 emby.folders
+        的 SubFolder（单个库位置），不刷整个媒体库。"""
+        folders = getattr(emby, "folders", []) or []
+        targets: dict[str, str] = {}
+        for u in updates:
+            match = self._match_library(u["Path"], folders)
+            if match:
+                _name, matched_path, item_id = match
+                if item_id:
+                    targets[item_id] = matched_path
+        out = []
+        for item_id, matched_path in targets.items():
+            ok = self._refresh_item(emby, item_id)
+            logger.info(
+                "[EmbyRefreshPlus] 外部精准刷新位置目录条目刷新："
+                f"{matched_path} 结果={'成功' if ok else '失败'}")
+            out.append({"path": matched_path, "ok": bool(ok)})
+        return out
 
     def _queue_snapshot(self) -> list[dict[str, Any]]:
         """返回队列公开摘要，不暴露请求内部字段。"""
@@ -788,6 +1001,26 @@ class EmbyRefreshPlus(_PluginBase):
                     "model": "enabled", "label": "启用插件",
                     "hint": "MP 整理完成后自动通知 Emby 精准扫目录；关闭后手动刷新也停用。",
                     "persistentHint": True}}),
+                row({"component": "VSwitch", "props": {
+                    "model": "external_refresh_enabled",
+                    "label": "外部插件精准刷新接口（默认开）",
+                    "hint": "MpTtdLink 等插件感知 CD2/115 变化后统一经本插件通知 Emby（Created/Deleted 批量精准刷新），不各刷各的；关闭后外部请求被拒。",
+                    "persistentHint": True}}),
+                row({"component": "VSwitch", "props": {
+                    "model": "external_bypass_ignore",
+                    "label": "外部显式请求绕过忽略路径（默认开）",
+                    "hint": "忽略路径只挡整理事件自动刷新；外部插件明确指定的 CD2/STRM 路径仍通知 Emby。",
+                    "persistentHint": True}}),
+                row({"component": "VSwitch", "props": {
+                    "model": "external_item_refresh",
+                    "label": "外部更新逐目录条目刷新（默认开）",
+                    "hint": "Media/Updated 对实时监控未就绪的挂载（如 CD2）可能不处理；开启后另按最深媒体库位置逐目录刷新条目，强制重扫该位置，Created 发现新文件、Deleted 移除死条目，不全库扫。",
+                    "persistentHint": True}}),
+                row({"component": "VTextField", "props": {
+                    "model": "external_max_updates",
+                    "label": "外部单次最多通知路径数（默认 1000）",
+                    "type": "number", "hint": "1–10000，防异常刷屏。",
+                    "persistentHint": True}}),
                 row({"component": "VSelect", "props": {
                     "model": "mediaservers", "label": "Emby 媒体服务器",
                     "items": embys, "multiple": True, "chips": True, "clearable": True,
@@ -900,6 +1133,10 @@ class EmbyRefreshPlus(_PluginBase):
             "mediaservers": [],
             "ignore_paths": ["/media-115-CD2", "/media-115-strm"],
             "path_mappings": "",
+            "external_refresh_enabled": True,
+            "external_bypass_ignore": True,
+            "external_max_updates": 1000,
+            "external_item_refresh": True,
             "refresh_now": False,
             "refresh_path": "",
             "refresh_result": "",
@@ -1084,6 +1321,27 @@ class EmbyRefreshPlus(_PluginBase):
         :param event: 插件动作事件，data.action 为手动刷新标识
         """
         data = event.event_data or {}
+        if str(data.get("action") or "") == self._EXTERNAL_ACTION:
+            # 外部插件统一精准刷新：处理后回 ack（带 request_id），
+            # 调用方据此确认是否已由本插件通知，失败再兜底。
+            result = self.refresh_paths_external(
+                data.get("updates"),
+                source=str(data.get("source")
+                           or data.get("source_plugin") or ""),
+                server_name=str(data.get("server") or ""))
+            try:
+                eventmanager.send_event(EventType.PluginAction, {
+                    "action": self._EXTERNAL_ACK_ACTION,
+                    "request_id": str(data.get("request_id") or ""),
+                    "ok": bool(result.get("ok")),
+                    "submitted": result.get("submitted"),
+                    "detail": result.get("detail") or "",
+                    "source_plugin": "EmbyRefreshPlus",
+                })
+            except Exception as err:  # noqa: BLE001
+                logger.warning(
+                    f"[EmbyRefreshPlus] 外部刷新 ack 发送失败：{err}")
+            return
         if str(data.get("action") or "") != self._ACTION_REFRESH:
             return
         # 命令参数由宿放在 arg_str 中下发，例如 /embyrefresh <路径>
