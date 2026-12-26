@@ -2,8 +2,6 @@
 
 MoviePilot V3 插件：监听 `EventType.TransferComplete`，在整理完成后只要求 Emby 重扫真正发生变化的目录，不做全库扫描。
 
-现行版本：**v1.8.9**（未正式发布）。
-
 ## 通知顺序
 
 1. **路径映射（首选，需配置）**：把 MP 侧整理路径按「路径映射」换成 Emby 侧可见路径，直接让 Emby 重扫该目录。Emby 尚未建立条目时也能靠扫目录发现新文件。
@@ -29,15 +27,6 @@ MoviePilot V3 插件：监听 `EventType.TransferComplete`，在整理完成后�
 
 映射目标必须是 Emby 已加入媒体库的路径，否则 Emby 会接受请求但扫不到内容。
 
-## 外部批量精准刷新（v1.8.9）
-
-CD2 备份搬运、115 整理等外部变化由 MpTtdLink 做目录映射（本地源 → 115 目标 → Emby 库路径）与逐集验真，通知统一经本插件发给 Emby，不各刷各的：
-
-- **PluginAction 事件**：`action=emby_refresh_paths`，带 `request_id`、`updates=[{path, update_type: Created|Deleted|Modified}]`、`source`；本插件处理后回 `emby_refresh_paths_ack`（含 ok/提交数/说明），调用方据此确认。
-- **HTTP 接口**：`POST /api/v1/plugin/EmbyRefreshPlus/refresh_paths`（bear 认证），body 同上，可选 `server` 指定 Emby。
-- 只通知指定路径，绝不全库扫；路径须为 Emby 侧绝对路径，非法条目丢弃，单次条数有上限。Media/Updated 按 5 条分片提交（大批实际删除 Emby 会返回 500）；另按最深媒体库位置逐目录条目刷新强制重扫该位置——Media/Updated 对实时监控未就绪的挂载（如 CD2）可能返回 204 却不处理，条目刷新才能 Created 发现新文件、Deleted 移除死条目（配置项 `external_item_refresh` 默认开）。
-- 配置项：外部接口开关（默认开）、外部显式请求绕过忽略路径（默认开；忽略路径只挡整理事件自动刷新，外部明确指定的 CD2/STRM 路径仍通知）、单次最多通知路径数（默认 1000，1–10000）。
-
 ## 手动刷新
 
 - **设置页按钮**：「立即刷新 Emby」点击后立即处理当前排队或最近一次整理的路径，结果显示在下方的「刷新结果」栏。
@@ -49,7 +38,6 @@ CD2 备份搬运、115 整理等外部变化由 MpTtdLink 做目录映射（本�
 - 接口（bear 认证）：
   - `GET  /api/v1/plugin/EmbyRefreshPlus/status`
   - `POST /api/v1/plugin/EmbyRefreshPlus/refresh?path=<可选>`
-  - `POST /api/v1/plugin/EmbyRefreshPlus/refresh_paths`（外部批量精准刷新，见上）
 
 ## 详情页
 
@@ -61,8 +49,4 @@ CD2 备份搬运、115 整理等外部变化由 MpTtdLink 做目录映射（本�
 
 ## 安装
 
-在 MoviePilot 插件市场添加本仓库为插件源后安装「Emby精准刷新增强」；也可以克隆本仓库后将仓库根目录加入 `PLUGIN_LOCAL_REPO_PATHS` 以本地源安装（本地源不会被市场版本覆盖）。
-
-## 许可
-
-GPL-3.0，见 [LICENSE](LICENSE)。
+此目录为 V3 插件源格式。将仓库根目录加入 `PLUGIN_LOCAL_REPO_PATHS`，再安装本插件即可；本地源安装不会被市场版本覆盖。

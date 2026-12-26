@@ -26,16 +26,11 @@ class EmbyRefreshPlus(_PluginBase):
     """监听整理完成事件，只让 Emby 重扫真正发生变化的那一个目录。"""
 
     plugin_name = "Emby精准刷新增强"
-    plugin_desc = (
-        "整理完成后通知 Emby 重扫对应目录：优先用配置的路径映射，"
-        "其次按媒体身份取条目自身路径，都不依赖全库扫描。"
-        "外部插件（如 MpTtdLink 的 CD2 搬运监测）也可经批量精准"
-        "刷新接口统一通知 Emby（Created/Deleted），不各刷各的。"
-    )
+    plugin_desc = "整理完成后通知 Emby 精准重扫对应目录，不扫全库。"
     # 裸文件名会被 MP 前端从内置图标库 /plugin_icon/ 取，定制图不在里面会显示默认拼图；
     # 必须给完整 raw URL（仓库根目录图标），前端对 http 开头原样使用。
     plugin_icon = "https://raw.githubusercontent.com/TheOne-668/MP-EmbyRefreshPlus/main/embyrefreshplus.png"
-    plugin_version = "1.8.9"
+    plugin_version = "1.8.10"
     plugin_author = "TheOne-668"
     author_url = "https://github.com/TheOne-668"
     plugin_config_prefix = "embyrefreshplus_"

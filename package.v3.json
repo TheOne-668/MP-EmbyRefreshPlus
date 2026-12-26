@@ -1,16 +1,17 @@
 {
   "EmbyRefreshPlus": {
     "name": "Emby精准刷新增强",
-    "description": "整理完成后通知 Emby 重扫对应目录：优先用配置的路径映射，其次按媒体身份取条目自身路径，都不依赖全库扫描。",
+    "description": "整理完成后通知 Emby 精准重扫对应目录，不扫全库。",
     "labels": "媒体服务器,Emby,整理",
-    "version": "1.8.9",
+    "version": "1.8.10",
     "icon": "https://raw.githubusercontent.com/TheOne-668/MP-EmbyRefreshPlus/main/embyrefreshplus.png",
     "author": "TheOne-668",
     "level": 1,
     "system_version": ">=3.2.0",
     "history": {
-      "v1.8.9": "外部精准刷新实证修复：Media/Updated Deleted 对挂载返回204但不移除条目时，外部更新改5条分片，并按最深媒体库位置逐目录条目刷新强制重扫该位置（Created发现/Deleted移除，只刷命中位置不全库扫），配置项 external_item_refresh 默认开。",
-      "v1.8.8": "外部批量精准刷新接口：新增 PluginAction 事件 emby_refresh_paths（带 request_id 回 ack）与 POST /refresh_paths 接口，供其他插件在感知网盘变化并完成目录映射后统一经本插件通知 Emby（批量 Created/Deleted/Modified，只刷指定路径不全库扫）；配置项含外部接口开关（默认开）、外部显式请求绕过忽略路径（默认开）、单次最多通知路径数（默认 1000）。",
+      "v1.8.10": "插件介绍简化：只写作用，变更记录不再写进介绍。",
+      "v1.8.9": "外部精准刷新实证修复（未正式发布）：绿联实证 Media/Updated Deleted 对 CD2 挂载返回204但不移除条目（实时监控未就绪时通知无人处理），且单批>=10条实际删除 Emby 返回500、5条成功；外部更新改5条分片，并按最深媒体库位置逐目录条目刷新强制重扫该位置（Created发现/Deleted移除，只刷命中位置不全库扫），配置项 external_item_refresh 默认开。",
+      "v1.8.8": "外部批量精准刷新接口（架构定版，未正式发布）：新增 PluginAction 事件 emby_refresh_paths（带 request_id 回 ack）与 POST /refresh_paths 接口，供 MpTtdLink 等插件在感知 CD2/115 变化并完成目录映射后统一经本插件通知 Emby（批量 Created/Deleted/Modified，只刷指定路径不全库扫），不各刷各的；配置项含外部接口开关（默认开）、外部显式请求绕过忽略路径（默认开，忽略路径只挡整理事件自动刷新）、单次最多通知路径数（默认 1000）。",
       "v1.8.7": "历史保留天数改为可设置：设置页新增「历史保留（天）」（默认 30，可设 1–365，带 7/30/90/180 天快捷按钮）；最近事件与刷新请求按设置天数清理，改小保存后立即清掉更早记录，详情页「近X天事件」统计跟随设置。",
       "v1.8.6": "修复插件图标显示默认拼图：plugin_icon 与 package icon 由裸文件名改完整 raw URL。裸文件名会被 MP 前端从内置图标库取图，定制图标不在库里必然 404 显示拼图；完整 URL 前端原样使用。",
       "v1.8.5": "修复点「测试映射」页面闪烁：详情页 events 按钮点击会弹全屏「正在处理」遮罩并整页重渲染；测试映射是纯查询，改为原地请求、结果直接显示在按钮旁，页面不动。事件条目里的「测试这一条的映射」同样处理。",
