@@ -30,7 +30,7 @@ class EmbyRefreshPlus(_PluginBase):
     # 裸文件名会被 MP 前端从内置图标库 /plugin_icon/ 取，定制图不在里面会显示默认拼图；
     # 必须给完整 raw URL（仓库根目录图标），前端对 http 开头原样使用。
     plugin_icon = "https://raw.githubusercontent.com/TheOne-668/MP-EmbyRefreshPlus/main/embyrefreshplus.png"
-    plugin_version = "1.9.0"
+    plugin_version = "1.9.1"
     plugin_author = "TheOne-668"
     author_url = "https://github.com/TheOne-668"
     plugin_config_prefix = "embyrefreshplus_"
