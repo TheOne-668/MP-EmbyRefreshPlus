@@ -5,10 +5,13 @@
         <div class="erp-cfg-title">Emby 精准刷新增强 · 设置</div>
         <div class="erp-cfg-sub">只通知 Emby 扫描新入库目录，避免全库扫描卡顿；带「推荐」标记的为实测最佳默认值</div>
       </div>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
       <div class="erp-cfg-tabs">
         <button v-for="t in tabs" :key="t.k" class="erp-ctab" :class="{ 'is-on': tab === t.k }" @click="tab = t.k">
           {{ t.label }}
         </button>
+      </div>
+      <v-btn icon="mdi-close" size="small" variant="text" @click="emit('close')" />
       </div>
     </div>
 
@@ -80,19 +83,19 @@
       </div>
       <v-row dense class="mt-3">
         <v-col cols="12" sm="6">
-          <v-text-field v-model.number="form.delay" type="number" label="防抖合并延迟（秒）【推荐：10】" variant="outlined" density="compact" hint="同剧多集连续整理时合并为一次通知，减少 Emby I/O 抖动" persistent-hint />
+          <v-text-field v-model.number="form.delay" type="number" label="防抖合并延迟（秒）" variant="outlined" density="compact" hint="【推荐 10 秒】同剧多集连续整理时合并为一次通知，减少 Emby I/O 抖动" persistent-hint />
         </v-col>
         <v-col cols="12" sm="6">
-          <v-text-field v-model.number="form.max_delay" type="number" label="最长等待上限（秒）【推荐：60】" variant="outlined" density="compact" hint="批量整理整季剧集时，达到上限立即发一次扫描，避免久等" persistent-hint />
+          <v-text-field v-model.number="form.max_delay" type="number" label="最长等待上限（秒）" variant="outlined" density="compact" hint="【推荐 60 秒】批量整理整季剧集时，达到上限立即发一次扫描" persistent-hint />
         </v-col>
         <v-col cols="12" sm="6" class="mt-3">
-          <v-text-field v-model.number="form.verify_delay" type="number" label="入库回查延迟（秒）【推荐：90】" variant="outlined" density="compact" hint="扫描 90 秒后核验 Emby 是否已出现条目，未出现自动入重试队列（0=关闭）" persistent-hint />
+          <v-text-field v-model.number="form.verify_delay" type="number" label="入库回查延迟（秒）" variant="outlined" density="compact" hint="【推荐 90 秒】刷新后核验 Emby 是否出现条目，未出现自动入重试队列（0=关闭）" persistent-hint />
         </v-col>
         <v-col cols="12" sm="6" class="mt-3">
-          <v-text-field v-model="form.retry_delays" label="失败重试退避（秒）【推荐：60,300,900】" variant="outlined" density="compact" placeholder="60,300,900" hint="依次间隔 1 分钟、5 分钟、15 分钟自动重试，应对网盘挂载短暂延迟" persistent-hint />
+          <v-text-field v-model="form.retry_delays" label="失败重试退避（秒）" variant="outlined" density="compact" placeholder="60,300,900" hint="【推荐 60,300,900】依次间隔 1 / 5 / 15 分钟自动重试，应对挂载延迟" persistent-hint />
         </v-col>
         <v-col cols="12" sm="6" class="mt-3">
-          <v-text-field v-model.number="form.retention_days" type="number" label="历史记录保留天数【推荐：7】" variant="outlined" density="compact" hint="控制详情页事件历史与数据库体积，推荐 7~14 天" persistent-hint />
+          <v-text-field v-model.number="form.retention_days" type="number" label="历史记录保留天数" variant="outlined" density="compact" hint="【推荐 7 天】控制详情页事件历史与数据库体积，推荐 7~14 天" persistent-hint />
         </v-col>
       </v-row>
     </div>
@@ -116,7 +119,7 @@
           <div class="erp-fhint"><span class="erp-rec">推荐：关</span> 保持与本地忽略清单口径一致；仅排查漏刷时开启</div>
         </v-col>
         <v-col cols="12" sm="6" class="mt-2">
-          <v-text-field v-model.number="form.external_max_updates" type="number" label="单次批量更新上限【推荐：200】" variant="outlined" density="compact" hint="防止一次推送过多路径阻塞 Emby，超过将自动分批" persistent-hint />
+          <v-text-field v-model.number="form.external_max_updates" type="number" label="单次批量更新上限" variant="outlined" density="compact" hint="【推荐 200 条】防止一次推送过多路径阻塞 Emby，超过自动分批" persistent-hint />
         </v-col>
       </v-row>
     </div>
@@ -203,7 +206,7 @@ function save() {
 </script>
 
 <style scoped>
-.erp-cfg { display: flex; flex-direction: column; gap: 14px; padding: 4px 2px; }
+.erp-cfg { display: flex; flex-direction: column; gap: 14px; padding: 20px 24px 22px; box-sizing: border-box; }
 .erp-cfg-head {
   display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
   padding-bottom: 10px; border-bottom: 1px solid rgba(var(--v-border-color), 0.14);
