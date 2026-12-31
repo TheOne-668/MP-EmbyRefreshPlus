@@ -30,7 +30,7 @@ class EmbyRefreshPlus(_PluginBase):
     # 裸文件名会被 MP 前端从内置图标库 /plugin_icon/ 取，定制图不在里面会显示默认拼图；
     # 必须给完整 raw URL（仓库根目录图标），前端对 http 开头原样使用。
     plugin_icon = "https://raw.githubusercontent.com/TheOne-668/MP-EmbyRefreshPlus/main/embyrefreshplus.png"
-    plugin_version = "1.8.10"
+    plugin_version = "1.9.0"
     plugin_author = "TheOne-668"
     author_url = "https://github.com/TheOne-668"
     plugin_config_prefix = "embyrefreshplus_"
@@ -318,19 +318,34 @@ class EmbyRefreshPlus(_PluginBase):
 
         :return: data 含开关、服务器、映射与最近事件
         """
+        available_servers: list[str] = []
+        try:
+            available_servers = [
+                str(cfg.name) for cfg in (get_mediaserver_configs() or [])
+                if getattr(cfg, "type", "") == "emby" and getattr(cfg, "name", "")
+            ]
+        except Exception:  # noqa: BLE001
+            available_servers = list(self._servers)
+        raw_recent = self._prune_recent_records(
+            self.get_data(self._RECENT_KEY) or [],
+            retention_days=self._retention_days)
+        recent = list(reversed(raw_recent[-self._RECENT_DISPLAY_LIMIT:]))
         return Response(success=True, message="刷新状态", data={
             "enabled": self._enabled,
             "delay": self._delay,
+            "max_delay": getattr(self, "_max_delay", 60),
+            "verify_delay": getattr(self, "_verify_delay", 90),
+            "enable_verify": getattr(self, "_verify_delay", 90) > 0,
+            "notify": getattr(self, "_notify", False),
             "servers": list(self._servers),
+            "available_servers": available_servers,
             "mappings": [f"{source} => {target}" for source, target in self._path_mappings],
             "pending": sum(len(items) for items in self._pending.values()),
             "retry_queue": len(self._retry_queue),
             "queue": self._queue_snapshot(),
             "retention_days": self._retention_days,
-            "recent_total": len(self._prune_recent_records(
-                self.get_data(self._RECENT_KEY) or [],
-                retention_days=self._retention_days)),
-            "recent": self._recent_events(limit=self._RECENT_DISPLAY_LIMIT),
+            "recent_total": len(raw_recent),
+            "recent": recent,
             "external_refresh_enabled": self._external_enabled,
             "external_bypass_ignore": self._external_bypass_ignore,
             "external_max_updates": self._external_max_updates,
@@ -668,6 +683,11 @@ class EmbyRefreshPlus(_PluginBase):
                 'word-break:break-all"></span>'
             ),
         }
+
+    @staticmethod
+    def get_render_mode() -> tuple[str, str]:
+        """声明使用 Vue 3 联邦组件渲染详情页与配置页（v1.9.0 方案B升级）。"""
+        return "vue", "dist/assets"
 
     def get_page(self) -> Optional[list[dict]]:
         """返回插件详情页：状态总览、流程、手动操作、队列与可筛选事件。

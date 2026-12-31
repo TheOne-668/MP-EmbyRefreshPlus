@@ -77,7 +77,10 @@ EmbyRefreshPlus = _mod.EmbyRefreshPlus
 
 
 def test_version_and_icon():
-    assert EmbyRefreshPlus.plugin_version == "1.8.7"
+    import json
+    pkg = json.loads((_PLUGIN.parents[2] / "package.v3.json").read_text(encoding="utf-8"))
+    assert EmbyRefreshPlus.plugin_version == pkg["EmbyRefreshPlus"]["version"]
+    assert EmbyRefreshPlus.get_render_mode() == ("vue", "dist/assets")
     # 裸文件名会从 MP 内置图标库取图显示拼图，必须是完整 raw URL
     assert EmbyRefreshPlus.plugin_icon == (
         "https://raw.githubusercontent.com/TheOne-668/MP-EmbyRefreshPlus/main/embyrefreshplus.png"

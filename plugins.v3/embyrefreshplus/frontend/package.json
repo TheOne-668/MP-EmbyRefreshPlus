@@ -1,0 +1,7 @@
+{
+  "name": "embyrefreshplus-frontend",
+  "private": true,
+  "version": "1.9.0",
+  "type": "module",
+  "scripts": { "build": "vite build" }
+}
